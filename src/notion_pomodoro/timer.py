@@ -7,6 +7,7 @@ from typing import Optional
 from rich.align import Align
 from rich.console import Console, Group
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.prompt import Prompt
@@ -74,7 +75,7 @@ class PomodoroTimer:
         )
 
         task_id = progress.add_task(
-            description=task_name or session_type,
+            description=escape(task_name or session_type),
             total=total_seconds,
             remaining=self._format_time(total_seconds)
         )
@@ -96,7 +97,7 @@ class PomodoroTimer:
                 table.add_row(f"⏱  Session: {session_type}", f"Target: {duration_minutes}m")
 
             if task_name and not is_break:
-                table.add_row(f"🎯 Task: [bold]{task_name}[/bold]", f"Elapsed: {self._format_time(curr_elapsed)}")
+                table.add_row(f"🎯 Task: [bold]{escape(task_name)}[/bold]", f"Elapsed: {self._format_time(curr_elapsed)}")
 
             # Big stylized countdown text
             clock_text = Text(f" {time_str} ", style=f"bold {theme_color} on default", justify="center")
@@ -105,7 +106,7 @@ class PomodoroTimer:
                 Align.center(clock_text),
                 Align.center(progress),
                 Align.center(table),
-                Align.center(Text("[dim]Press Ctrl+C to pause / options[/dim]", style="dim")),
+                Align.center(Text("Press Ctrl+C to pause / options", style="dim")),
             )
 
             return Panel(

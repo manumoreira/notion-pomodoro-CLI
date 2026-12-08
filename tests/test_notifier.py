@@ -50,3 +50,18 @@ def test_notify_session_end_long_break():
 
     rendered = out.getvalue()
     assert "Long Break Ended!" in rendered
+
+
+def test_notify_session_end_escapes_task_name_and_sends_plain_os_text():
+    import io
+    from unittest.mock import patch
+    from rich.console import Console
+    from notion_pomodoro.notifier import notify_session_end
+
+    out = io.StringIO()
+    with patch("notion_pomodoro.notifier.send_system_notification") as mock_send, \
+         patch("notion_pomodoro.notifier.ring_bell"):
+        notify_session_end("work", task_name="[/x] bug", console=Console(file=out, width=120), os_notify=True)
+    assert "[/x] bug" in out.getvalue()
+    msg = mock_send.call_args[0][1]
+    assert "[bold]" not in msg and "[/x] bug" in msg

@@ -57,3 +57,18 @@ def test_timer_pause_prompts_render_intact():
     assert "[r]esume" in rendered_work
     assert "[f]inish early & log" in rendered_work
     assert "[q]uit/cancel" in rendered_work
+
+
+def test_timer_renders_task_name_with_markup_literally():
+    import io
+    from rich.console import Console
+    from notion_pomodoro.timer import PomodoroTimer
+
+    out = io.StringIO()
+    timer = PomodoroTimer(console=Console(file=out, color_system=None, width=120))
+    result = timer.run(duration_minutes=0, task_name="Fix [/x] parser")
+    assert result.completed
+    text = out.getvalue()
+    assert "Fix [/x] parser" in text
+    assert "Press Ctrl+C to pause" in text
+    assert "[dim]" not in text

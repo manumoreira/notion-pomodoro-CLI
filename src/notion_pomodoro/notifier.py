@@ -7,6 +7,7 @@ from typing import Optional
 
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 
@@ -96,19 +97,20 @@ def notify_session_end(
     if session_type.lower() == "work":
         title = "🍅 Pomodoro Completed!"
         if task_name:
-            msg = f"Finished focus block on: [bold]{task_name}[/bold]. Time for a break!"
+            msg = f"Finished focus block on: [bold]{escape(task_name)}[/bold]. Time for a break!"
+            plain_msg = f"Finished focus block on: {task_name}. Time for a break!"
         else:
-            msg = "Focus session completed. Time for a break!"
+            msg = plain_msg = "Focus session completed. Time for a break!"
         border_style = "green"
         sound = "Hero"
     elif session_type.lower() == "short_break":
         title = "☕ Short Break Ended!"
-        msg = "Break is over. Ready to start your next focus session?"
+        msg = plain_msg = "Break is over. Ready to start your next focus session?"
         border_style = "cyan"
         sound = "Glass"
     else:  # Long break
         title = "🌴 Long Break Ended!"
-        msg = "Fully recharged? Let's dive back into focus!"
+        msg = plain_msg = "Fully recharged? Let's dive back into focus!"
         border_style = "magenta"
         sound = "Ping"
 
@@ -121,4 +123,4 @@ def notify_session_end(
     )
 
     if os_notify:
-        send_system_notification(title, msg, sound_name=sound)
+        send_system_notification(title, plain_msg, sound_name=sound)
