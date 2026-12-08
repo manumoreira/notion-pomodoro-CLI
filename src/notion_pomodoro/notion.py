@@ -1,5 +1,6 @@
 """Notion API client integration for validating databases and logging Pomodoro sessions."""
 
+import logging
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, Optional, Tuple
@@ -23,7 +24,7 @@ def _notion_errors(action: str) -> Iterator[None]:
     except NotionError:
         raise
     except APIResponseError as err:
-        raise NotionError(f"Could not {action}: {err} ({err.code})") from err
+        raise NotionError(f"Could not {action}: {err} ({_code(err)})") from err
     except RequestTimeoutError as err:
         raise NotionError(f"Could not {action}: request timed out") from err
     except Exception as err:
@@ -104,6 +105,11 @@ def _choose_status(
     return by_alias(_IN_PROGRESS_ALIASES) or by_group(_IN_PROGRESS_GROUPS)
 
 
+def _code(err: APIResponseError) -> str:
+    """Notion error code as plain text ('rate_limited', not 'APIErrorCode.RateLimited')."""
+    return str(getattr(err.code, "value", err.code))
+
+
 def _normalize_title(title: str) -> str:
     """Normalize a task title for comparison: collapse whitespace, ignore case."""
     return " ".join(title.split()).casefold()
@@ -115,7 +121,9 @@ class NotionLogger:
     def __init__(self, api_key: str, database_id: str):
         self.api_key = api_key
         self.database_id = database_id
-        self.client = Client(auth=api_key)
+        # notion_client logs every failed request at WARNING to stderr; the CLI reports
+        # errors itself, so only let through errors from the library.
+        self.client = Client(auth=api_key, log_level=logging.ERROR)
 
     def _get_db_info(self) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[str]]:
         """
@@ -199,7 +207,7 @@ class NotionLogger:
             elif err.code == "rate_limited":
                 return False, "Notion API rate limit exceeded. Please try again in a few moments.", {}
             else:
-                return False, f"Notion API error: {err} (code: {err.code})", {}
+                return False, f"Notion API error: {err} (code: {_code(err)})", {}
 
         except RequestTimeoutError:
             return False, "Notion API request timed out. Please check your network connection.", {}

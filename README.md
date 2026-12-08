@@ -140,6 +140,15 @@ pomodoro break -m 10    # custom 10-min break
 pomodoro log --task "Refactor Auth" --pomodoros 2 --duration 50 --tag "Engineering" --done
 ```
 
+### Offline / Failed Saves
+If Notion can't be reached when a session ends (network down, rate limit, expired token), the session is **not lost**. It's saved to `~/.config/notion-pomodoro/pending.jsonl` and retried automatically the next time you run `pomodoro start` or `pomodoro log`.
+```bash
+pomodoro sync                 # retry pending sessions now
+pomodoro sync --list          # show what's pending and the last error
+pomodoro sync --discard ID    # drop a pending session you don't want to log
+```
+> If Notion applied an update but the response never came back (for example, a timeout right after the write), retrying adds that session again. Check the task in Notion before syncing if the error was a timeout.
+
 ### Inspect Configuration & Notion Database Mapping
 ```bash
 pomodoro status
