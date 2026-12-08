@@ -106,6 +106,8 @@ pomodoro start -w 30 -s 10 -l 20 -c 4
 > - **[2]** Create it as a new task in Notion upon completion
 > - **[3]** Continue timer untracked (runs locally without logging to Notion)
 > - **[q]** Cancel session
+>
+> Tasks are matched by **exact title** (case-insensitive), so `Auth` never updates `Refactor Auth flow`. Updating an existing task never renames it or overwrites its project/client: multi-select tags are merged, and select/text values are only filled in when empty. If Notion can't be reached, the CLI reports the error instead of creating a duplicate task.
 
 
 When the timer completes:

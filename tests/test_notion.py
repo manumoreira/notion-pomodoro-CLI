@@ -146,3 +146,148 @@ def test_record_or_increment_task_updates_existing():
     assert props["Time Spent (min)"]["number"] == 75
     assert props["Status"]["status"]["name"] == "Done"
 
+
+
+# --- Data-safety regression tests -------------------------------------------
+
+import pytest
+from notion_client.errors import APIResponseError, APIErrorCode
+from notion_pomodoro.notion import NotionError
+
+SCHEMA = {
+    "properties": {
+        "Task": {"type": "title"},
+        "Status": {"type": "status", "status": {"options": [{"name": "In Progress"}, {"name": "Done"}]}},
+        "Project/client": {"type": "multi_select"},
+        "Pomodoros": {"type": "number"},
+        "Time Spent (min)": {"type": "number"},
+    }
+}
+
+
+def _page(page_id, title, poms=0, mins=0, projects=None):
+    return {
+        "id": page_id,
+        "url": f"https://notion.so/{page_id}",
+        "properties": {
+            "Task": {"title": [{"plain_text": title}]},
+            "Pomodoros": {"number": poms},
+            "Time Spent (min)": {"number": mins},
+            "Status": {"status": {"name": "In Progress"}},
+            "Project/client": {"multi_select": [{"name": p} for p in (projects or [])]},
+        },
+    }
+
+
+def _logger(query_results=None):
+    logger = NotionLogger(api_key="secret_test", database_id="db123")
+    logger.client = MagicMock()
+    logger.client.databases.retrieve = MagicMock(return_value=SCHEMA)
+    logger.client.databases.query = MagicMock(
+        return_value={"results": query_results or [], "has_more": False}
+    )
+    logger.client.pages.create = MagicMock(return_value={"id": "new-page", "url": "https://notion.so/new-page"})
+    logger.client.pages.update = MagicMock(side_effect=lambda page_id, properties: {"id": page_id, "url": "u"})
+    return logger
+
+
+def _api_error(code=APIErrorCode.RateLimited):
+    import httpx
+    return APIResponseError(code, 429, "rate limited", httpx.Headers(), "")
+
+
+def test_find_task_ignores_partial_title_matches():
+    """'Auth' must not match 'Refactor Auth flow' (issue #1)."""
+    logger = _logger([_page("p1", "Refactor Auth flow")])
+    assert logger.find_task_by_title("Auth") is None
+
+
+def test_find_task_returns_real_title_for_case_insensitive_match():
+    logger = _logger([_page("p1", "Refactor Auth flow"), _page("p2", "Write Report")])
+    found = logger.find_task_by_title("  write report ")
+    assert found["id"] == "p2"
+    assert found["title"] == "Write Report"
+
+
+def test_log_with_partial_name_creates_instead_of_hijacking_other_task():
+    logger = _logger([_page("p1", "Refactor Auth flow", poms=4, mins=100)])
+    res = logger.record_or_increment_task(task_name="Auth", duration_minutes=25)
+    assert res["action"] == "created"
+    logger.client.pages.update.assert_not_called()
+
+
+def test_update_existing_task_never_rewrites_title():
+    logger = _logger([_page("p2", "Write Report", poms=2, mins=50)])
+    res = logger.record_or_increment_task(task_name="write report", duration_minutes=25)
+    assert res["action"] == "updated"
+    assert res["title"] == "Write Report"
+    props = logger.client.pages.update.call_args[1]["properties"]
+    assert "Task" not in props
+    assert props["Pomodoros"]["number"] == 3
+
+
+def test_update_existing_multi_select_merges_instead_of_overwriting():
+    """Existing tags must be kept; a new tag is appended (issue #2)."""
+    logger = _logger()
+    logger.client.pages.retrieve = MagicMock(return_value=_page("p1", "T", projects=["Acme", "Internal"]))
+    logger.record_or_increment_task(
+        task_name="T", page_id="p1", duration_minutes=25, project_client="Backend"
+    )
+    props = logger.client.pages.update.call_args[1]["properties"]
+    assert props["Project/client"]["multi_select"] == [
+        {"name": "Acme"}, {"name": "Internal"}, {"name": "Backend"}
+    ]
+
+
+def test_update_existing_multi_select_untouched_when_tag_already_present():
+    logger = _logger()
+    logger.client.pages.retrieve = MagicMock(return_value=_page("p1", "T", projects=["Acme", "Internal"]))
+    logger.record_or_increment_task(task_name="T", page_id="p1", duration_minutes=25, project_client="acme")
+    props = logger.client.pages.update.call_args[1]["properties"]
+    assert "Project/client" not in props
+
+
+def test_update_existing_select_is_not_overwritten():
+    schema = {"properties": dict(SCHEMA["properties"], **{"Project/client": {"type": "select"}})}
+    logger = _logger()
+    logger.client.databases.retrieve = MagicMock(return_value=schema)
+    page = _page("p1", "T")
+    page["properties"]["Project/client"] = {"select": {"name": "Acme"}}
+    logger.client.pages.retrieve = MagicMock(return_value=page)
+    logger.record_or_increment_task(task_name="T", page_id="p1", duration_minutes=25, project_client="Other")
+    props = logger.client.pages.update.call_args[1]["properties"]
+    assert "Project/client" not in props
+
+
+def test_page_retrieve_failure_raises_instead_of_creating_duplicate():
+    """A transient error must never be treated as 'task does not exist' (issue #3)."""
+    logger = _logger()
+    logger.client.pages.retrieve = MagicMock(side_effect=_api_error())
+    with pytest.raises(NotionError):
+        logger.record_or_increment_task(task_name="T", page_id="p1", duration_minutes=25)
+    logger.client.pages.create.assert_not_called()
+
+
+def test_search_failure_raises_instead_of_creating_duplicate():
+    logger = _logger()
+    logger.client.databases.query = MagicMock(side_effect=_api_error())
+    with pytest.raises(NotionError):
+        logger.record_or_increment_task(task_name="T", duration_minutes=25)
+    logger.client.pages.create.assert_not_called()
+
+
+def test_fetch_recent_tasks_raises_on_api_error():
+    logger = _logger()
+    logger.client.databases.query = MagicMock(side_effect=_api_error())
+    with pytest.raises(NotionError):
+        logger.fetch_recent_tasks()
+
+
+def test_find_task_paginates_until_exact_match():
+    logger = _logger()
+    logger.client.databases.query = MagicMock(side_effect=[
+        {"results": [_page("p1", "Report draft")], "has_more": True, "next_cursor": "c2"},
+        {"results": [_page("p2", "Report")], "has_more": False},
+    ])
+    assert logger.find_task_by_title("report")["id"] == "p2"
+    assert logger.client.databases.query.call_args_list[1][1]["start_cursor"] == "c2"

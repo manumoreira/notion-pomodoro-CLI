@@ -139,7 +139,7 @@ def _handle_unmatched_task(
     recent_tasks: list,
     notion_logger: NotionLogger,
     console: Console,
-) -> tuple[Optional[str], Optional[str], Optional[str], bool, bool, bool]:
+) -> tuple[Optional[str], Optional[str], bool, bool, bool]:
     """
     Handle task input when it doesn't match a direct number choice in recent_tasks.
     Checks Notion for an existing task with that title.
@@ -150,25 +150,35 @@ def _handle_unmatched_task(
       q: Cancel session
 
     Returns:
-        (task_name, page_id, tag, is_untracked, is_cancelled, retry_selection)
+        (task_name, page_id, is_untracked, is_cancelled, retry_selection)
     """
     clean_input = task_input.strip()
     if not clean_input:
-        return None, None, None, False, False, True
+        return None, None, False, False, True
 
     # 1. Check if name matches any recent task case-insensitively
     for t in recent_tasks:
         if t["title"].strip().lower() == clean_input.lower():
             console.print(f"[bold green]✓ Found task in Notion:[/bold green] [bold]{t['title']}[/bold]")
-            return t["title"], t["id"], t.get("project"), False, False, False
+            return t["title"], t["id"], False, False, False
 
-    # 2. Query Notion by title
-    with console.status(f"[cyan]Searching Notion for '{clean_input}'...[/cyan]"):
-        found = notion_logger.find_task_by_title(clean_input)
+    # 2. Query Notion by exact title
+    try:
+        with console.status(f"[cyan]Searching Notion for '{clean_input}'...[/cyan]"):
+            found = notion_logger.find_task_by_title(clean_input)
+    except NotionError as e:
+        # Can't verify right now: defer matching to logging time, which re-checks
+        # by exact title and fails loudly (never duplicates) if Notion is still down.
+        console.print(
+            f"[yellow]⚠️  {e}[/yellow]\n"
+            f"[dim]Continuing with '{clean_input}'; it will be matched by exact title "
+            f"(or created) when the session is logged.[/dim]\n"
+        )
+        return clean_input, None, False, False, False
 
     if found:
         console.print(f"[bold green]✓ Found task in Notion:[/bold green] [bold]{found['title']}[/bold]")
-        return found["title"], found["id"], found.get("project"), False, False, False
+        return found["title"], found["id"], False, False, False
 
     # 3. Not found in Notion -> Offer Medium options
     console.print(
@@ -191,15 +201,29 @@ def _handle_unmatched_task(
     )
 
     if action == "1":
-        return None, None, None, False, False, True
+        return None, None, False, False, True
     elif action == "2":
         console.print(f"[cyan]ℹ Will create '[bold]{clean_input}[/bold]' in Notion when session completes.[/cyan]\n")
-        return clean_input, None, None, False, False, False
+        return clean_input, None, False, False, False
     elif action == "3":
         console.print(f"[yellow]ℹ Running timer locally. This session will NOT be tracked in Notion.[/yellow]\n")
-        return clean_input, None, None, True, False, False
+        return clean_input, None, True, False, False
     else:  # "q"
-        return None, None, None, False, True, False
+        return None, None, False, True, False
+
+
+def _fetch_tasks_or_warn(notion_logger: NotionLogger, limit: int = 10) -> list:
+    """Fetch recent tasks; on failure print a warning and return an empty list."""
+    try:
+        with console.status("[cyan]Fetching active tasks from Notion...[/cyan]"):
+            return notion_logger.fetch_recent_tasks(limit=limit)
+    except NotionError as e:
+        console.print(
+            f"[yellow]⚠️  {e}[/yellow]\n"
+            "[dim]You can still type a task name; it will be matched by exact title "
+            "(or created) when the session is logged.[/dim]"
+        )
+        return []
 
 
 @app.command(name="start")
@@ -248,8 +272,8 @@ def start_cmd(
 
     # Validate command line --task if provided and Notion is connected
     if current_task and notion_logger and not no_log:
-        recent_tasks = notion_logger.fetch_recent_tasks(limit=10)
-        t_name, p_id, p_tag, untracked, cancelled, retry = _handle_unmatched_task(
+        recent_tasks = _fetch_tasks_or_warn(notion_logger)
+        t_name, p_id, untracked, cancelled, retry = _handle_unmatched_task(
             task_input=current_task,
             recent_tasks=recent_tasks,
             notion_logger=notion_logger,
@@ -263,7 +287,6 @@ def start_cmd(
         else:
             current_task = t_name
             current_page_id = p_id
-            current_tag = p_tag or current_tag
             task_untracked = untracked
 
     for cycle in range(1, total_cycles + 1):
@@ -272,8 +295,7 @@ def start_cmd(
             # Interactive task selection from Notion
             if notion_logger and not no_log:
                 while True:
-                    with console.status("[cyan]Fetching active tasks from Notion...[/cyan]"):
-                        recent_tasks = notion_logger.fetch_recent_tasks(limit=10)
+                    recent_tasks = _fetch_tasks_or_warn(notion_logger)
 
                     if recent_tasks:
                         table = Table(title="Select an active task from Notion or enter a task name", border_style="cyan")
@@ -306,11 +328,10 @@ def start_cmd(
                             selected = recent_tasks[int(user_input) - 1]
                             current_task = selected["title"]
                             current_page_id = selected["id"]
-                            current_tag = selected["project"] or current_tag
                             cycle_untracked = False
                             break
                         else:
-                            t_name, p_id, p_tag, untracked, cancelled, retry = _handle_unmatched_task(
+                            t_name, p_id, untracked, cancelled, retry = _handle_unmatched_task(
                                 task_input=user_input,
                                 recent_tasks=recent_tasks,
                                 notion_logger=notion_logger,
@@ -323,7 +344,6 @@ def start_cmd(
                                 continue
                             current_task = t_name
                             current_page_id = p_id
-                            current_tag = p_tag or current_tag
                             cycle_untracked = untracked
                             break
                     else:
@@ -384,7 +404,7 @@ def start_cmd(
                     console.print(
                         Panel(
                             f"[bold green]✓ {action_str} in Notion![/bold green]\n\n"
-                            f"• Task: [bold]{current_task}[/bold]\n"
+                            f"• Task: [bold]{res.get('title', current_task)}[/bold]\n"
                             f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+1)\n"
                             f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{actual_duration}m)\n"
                             f"• Status: [bold]{'Done' if is_done else 'In Progress'}[/bold]\n"
@@ -463,11 +483,15 @@ def tasks_cmd(
         raise typer.Exit(code=1)
 
     logger = NotionLogger(api_key=cfg.api_key, database_id=cfg.database_id)
-    with console.status("[cyan]Fetching tasks from Notion...[/cyan]"):
-        tasks = logger.fetch_recent_tasks(limit=limit)
+    try:
+        with console.status("[cyan]Fetching tasks from Notion...[/cyan]"):
+            tasks = logger.fetch_recent_tasks(limit=limit)
+    except NotionError as e:
+        console.print(f"[bold red]✗ {e}[/bold red]")
+        raise typer.Exit(code=1)
 
     if not tasks:
-        console.print("[yellow]No tasks found in the database or could not retrieve tasks.[/yellow]")
+        console.print("[yellow]No tasks found in the database.[/yellow]")
         return
 
     table = Table(title=f"Recent Notion Tasks ({len(tasks)})", border_style="cyan")
@@ -552,10 +576,12 @@ def log_cmd(
             console.print(
                 Panel(
                     f"[bold green]✓ {action_str} in Notion![/bold green]\n\n"
-                    f"• Task: [bold]{task}[/bold]\n"
+                    f"• Task: [bold]{res.get('title', task)}[/bold]\n"
                     f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+{pomodoros})\n"
                     f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{duration}m)\n"
-                    + (f"• Project/Client: [bold]{tag}[/bold]\n" if tag else "")
+                    + (f"• Project/Client: [bold]{tag}[/bold]\n" if tag and res.get("project_updated") else "")
+                    + (f"• Project/Client: [dim]unchanged (existing value kept)[/dim]\n"
+                       if tag and not res.get("project_updated") and res["action"] == "updated" else "")
                     + f"• Link: [link={res['url']}]{res['url']}[/link]",
                     border_style="green",
                 )
