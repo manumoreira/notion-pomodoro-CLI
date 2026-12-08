@@ -62,7 +62,6 @@ def test_cli_status_configured():
         work_minutes=25,
         short_break_minutes=5,
         long_break_minutes=15,
-        cycles=4,
     )
     with patch("notion_pomodoro.cli.load_config", return_value=mock_cfg):
         with patch("notion_pomodoro.cli.NotionLogger.validate_connection") as mock_val:
@@ -339,33 +338,46 @@ def test_handle_unmatched_task_with_markup_in_name():
     assert "Fix [/x] parser" in c.file.getvalue()
 
 
-# --- Cycle / break sequencing (issue #8) -------------------------------------
+# --- Pomodoro / break sequencing ---------------------------------------------
 
 import pytest
 
 
-def _run_start_sequence(args, cfg=None):
-    """Run `start --no-log` with an instant timer; return the session types in order."""
+def _run_start_sequence(args, cfg=None, answers=None):
+    """
+    Run `start --no-log -t Focus` with an instant timer.
+    `answers` are the task-picker inputs (default: keep the task forever).
+    Returns (session types in order, result).
+    """
     sessions = []
 
-    def fake_run(self, duration_minutes, session_type="Work", **kwargs):
-        sessions.append((session_type, duration_minutes))
+    def fake_run(self, duration_minutes, session_type="Work", task_name=None, **kwargs):
+        sessions.append((session_type, task_name))
         return TimerResult(completed=True, elapsed_seconds=0, total_seconds=0)
 
+    stdin = "".join(f"{a}\n" for a in answers) if answers is not None else "\n" * 40
     with patch("notion_pomodoro.cli.load_config", return_value=cfg or Config()), \
          patch("notion_pomodoro.cli.PomodoroTimer.run", fake_run), \
          patch("notion_pomodoro.cli.notify_session_end"):
-        result = runner.invoke(app, ["start", "--no-log", "-t", "Focus", *args], input="\n" * 20)
+        result = runner.invoke(app, ["start", "--no-log", "-t", "Focus", *args], input=stdin)
     assert result.exit_code == 0, result.output
-    return [s for s, _ in sessions]
+    return sessions, result
 
 
 W, S, L = "Work", "Short Break", "Long Break"
 
 
-def test_default_session_ends_with_long_break():
-    """With 4 cycles and a long break every 4, the long break must actually happen."""
-    assert _run_start_sequence([]) == [W, S, W, S, W, S, W, L]
+def _types(sessions):
+    return [s for s, _ in sessions]
+
+
+def test_session_continues_after_long_break_until_user_quits():
+    """The Pomodoro technique repeats sets: the session must not end after the long break."""
+    # 9 pomodoros (keep task with Enter 8 times after the first), then q at the picker.
+    sessions, result = _run_start_sequence([], answers=[""] * 8 + ["q"])
+    assert _types(sessions) == [W, S, W, S, W, S, W, L] * 2 + [W, S]
+    assert "Session Summary" in result.output
+    assert "9 pomodoros" in result.output
 
 
 @pytest.mark.parametrize("args, expected", [
@@ -374,13 +386,112 @@ def test_default_session_ends_with_long_break():
     (["-c", "2"], [W, S, W]),
     (["-c", "1", "-e", "1"], [W, L]),
 ])
-def test_cycles_and_long_break_interval_are_independent(args, expected):
-    assert _run_start_sequence(args) == expected
+def test_cycles_cap_and_long_break_interval(args, expected):
+    sessions, _ = _run_start_sequence(args)
+    assert _types(sessions) == expected
 
 
 def test_long_break_interval_comes_from_config():
-    cfg = Config(cycles=4, long_break_every=2, long_break_minutes=20)
-    assert _run_start_sequence([], cfg=cfg) == [W, S, W, L, W, S, W, L]
+    cfg = Config(long_break_every=2, long_break_minutes=20)
+    sessions, _ = _run_start_sequence(["-c", "4"], cfg=cfg)
+    assert _types(sessions) == [W, S, W, L, W, S, W, L]
+
+
+def test_picker_after_each_break_switches_or_keeps_task():
+    # After pomodoro 1: switch to "Email"; after 2: Enter keeps "Email"; after 3: quit.
+    sessions, result = _run_start_sequence([], answers=["Email", "", "q"])
+    work = [task for kind, task in sessions if kind == W]
+    assert work == ["Focus", "Email", "Email"]
+    assert "Focus" in result.output and "Email" in result.output
+    assert "3 pomodoros" in result.output
+
+
+def test_progress_label_numbers_pomodoros_and_sets():
+    from notion_pomodoro.cli import _progress_label
+    assert _progress_label(1, 4, None) == "🍅 #1 · Set 1 (1/4)"
+    assert _progress_label(5, 4, None) == "🍅 #5 · Set 2 (1/4)"
+    assert _progress_label(8, 4, 8) == "🍅 #8/8 · Set 2 (4/4)"
+
+
+def test_summary_reports_real_counts_when_cancelled_midway():
+    """Old code always claimed 'Completed N cycles', even after cancelling (issue #9)."""
+    calls = {"n": 0}
+
+    def fake_run(self, duration_minutes, session_type="Work", **kwargs):
+        if session_type == "Work":
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return TimerResult(completed=False, elapsed_seconds=60, total_seconds=1500,
+                                   interrupted=True, action="cancelled")
+        return TimerResult(completed=True, elapsed_seconds=0, total_seconds=0)
+
+    with patch("notion_pomodoro.cli.load_config", return_value=Config()), \
+         patch("notion_pomodoro.cli.PomodoroTimer.run", fake_run), \
+         patch("notion_pomodoro.cli.notify_session_end"):
+        result = runner.invoke(app, ["start", "--no-log", "-t", "Focus"], input="\n" * 5)
+    assert result.exit_code == 0, result.output
+    assert "1 pomodoro · 25m of focus" in result.output
+    assert "Completed" not in result.output
+
+
+def test_ctrl_c_at_picker_ends_session_with_summary():
+    def fake_run(self, duration_minutes, session_type="Work", **kwargs):
+        return TimerResult(completed=True, elapsed_seconds=0, total_seconds=0)
+
+    with patch("notion_pomodoro.cli.load_config", return_value=Config()), \
+         patch("notion_pomodoro.cli.PomodoroTimer.run", fake_run), \
+         patch("notion_pomodoro.cli.notify_session_end"), \
+         patch("notion_pomodoro.cli.Prompt.ask", side_effect=KeyboardInterrupt):
+        result = runner.invoke(app, ["start", "--no-log", "-t", "Focus"])
+    assert result.exit_code == 0, result.output
+    assert "Session ended" in result.output
+    assert "1 pomodoro" in result.output
+
+
+def test_notion_picker_enter_keeps_task_and_reuses_created_page():
+    """A task created in Notion by pomodoro 1 is updated by id afterwards, not searched again."""
+    cfg = Config(api_key="secret_test_12345678", database_id="db123")
+    recent = [{"id": "p9", "title": "Other", "project": "", "pomodoros": 0, "time_spent": 0,
+               "status": "", "url": "u"}]
+    results = [
+        {"action": "created", "id": "new-page", "title": "Brand New", "url": "u",
+         "pomodoros": 1, "time_spent": 25, "status": "In progress"},
+        {"action": "updated", "id": "new-page", "title": "Brand New", "url": "u",
+         "pomodoros": 2, "time_spent": 50, "status": None},
+    ]
+    with patch("notion_pomodoro.cli.load_config", return_value=cfg), \
+         patch("notion_pomodoro.cli.NotionLogger.fetch_recent_tasks", return_value=recent), \
+         patch("notion_pomodoro.cli.NotionLogger.find_task_by_title", return_value=None), \
+         patch("notion_pomodoro.cli.NotionLogger.record_or_increment_task", side_effect=results) as record, \
+         patch("notion_pomodoro.cli.PomodoroTimer.run",
+               return_value=TimerResult(completed=True, elapsed_seconds=1500, total_seconds=1500)), \
+         patch("notion_pomodoro.cli.notify_session_end"):
+        # picker: type new name -> "2" create; done? n; [break]; Enter keep; done? n; [break]; q
+        result = runner.invoke(app, ["start"], input="Brand New\n2\nn\n\nn\nq\n")
+
+    assert result.exit_code == 0, result.output
+    first, second = record.call_args_list
+    assert first.kwargs["page_id"] is None and first.kwargs["task_name"] == "Brand New"
+    assert second.kwargs["page_id"] == "new-page"
+    assert "2 pomodoros" in result.output
+
+
+def test_done_task_is_not_offered_as_keep_option():
+    cfg = Config(api_key="secret_test_12345678", database_id="db123")
+    recent = [{"id": "p1", "title": "Ship it", "project": "", "pomodoros": 0, "time_spent": 0,
+               "status": "", "url": "u"}]
+    res = {"action": "updated", "id": "p1", "title": "Ship it", "url": "u",
+           "pomodoros": 1, "time_spent": 25, "status": "Done"}
+    with patch("notion_pomodoro.cli.load_config", return_value=cfg), \
+         patch("notion_pomodoro.cli.NotionLogger.fetch_recent_tasks", return_value=recent), \
+         patch("notion_pomodoro.cli.NotionLogger.record_or_increment_task", return_value=res), \
+         patch("notion_pomodoro.cli.PomodoroTimer.run",
+               return_value=TimerResult(completed=True, elapsed_seconds=1500, total_seconds=1500)), \
+         patch("notion_pomodoro.cli.notify_session_end"):
+        # pick 1; done? y; [break]; picker: q
+        result = runner.invoke(app, ["start"], input="1\ny\nq\n")
+    assert result.exit_code == 0, result.output
+    assert "keep 'Ship it'" not in result.output
 
 
 def test_zero_long_break_interval_rejected():
