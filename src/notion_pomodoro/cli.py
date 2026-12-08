@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
@@ -64,6 +65,32 @@ def configure_cmd(
     use_global: bool = typer.Option(False, "--global", "-g", help="Save to global config ~/.config/notion-pomodoro/.env"),
 ):
     """Setup and validate Notion credentials and default timer durations."""
+    run_setup(
+        api_key=api_key,
+        database_id=database_id,
+        work_min=work_min,
+        short_break_min=short_break_min,
+        long_break_min=long_break_min,
+        cycles=cycles,
+        use_global=use_global,
+    )
+
+
+def run_setup(
+    api_key: Optional[str] = None,
+    database_id: Optional[str] = None,
+    work_min: Optional[int] = None,
+    short_break_min: Optional[int] = None,
+    long_break_min: Optional[int] = None,
+    cycles: Optional[int] = None,
+    use_global: bool = False,
+) -> None:
+    """
+    Interactive setup flow shared by `pomodoro init` and the first-run prompt in `start`.
+
+    Kept separate from the Typer command because calling a Typer command function
+    directly passes its `typer.Option(...)` defaults (OptionInfo objects) instead of None.
+    """
     console.print(
         Panel(
             "[bold cyan]⚙️ Notion Pomodoro Configuration Setup[/bold cyan]\n"
@@ -100,12 +127,12 @@ def configure_cmd(
     is_valid, msg, meta = logger.validate_connection()
 
     if not is_valid:
-        console.print(f"\n[bold red]✗ Validation Failed:[/bold red] {msg}\n")
+        console.print(f"\n[bold red]✗ Validation Failed:[/bold red] {escape(msg)}\n")
         raise typer.Exit(code=1)
 
-    console.print(f"[bold green]✓ {msg}[/bold green]")
+    console.print(f"[bold green]✓ {escape(msg)}[/bold green]")
     if "properties" in meta:
-        props_list = ", ".join([f"[cyan]{k}[/cyan] ({v})" for k, v in meta["properties"].items()])
+        props_list = ", ".join([f"[cyan]{escape(k)}[/cyan] ({v})" for k, v in meta["properties"].items()])
         console.print(f"[dim]Detected Database Columns:[/dim] {props_list}")
 
     # Save to file
@@ -122,7 +149,7 @@ def configure_cmd(
     console.print(
         Panel(
             f"[bold green]✓ Configuration successfully saved to:[/bold green]\n"
-            f"[cyan]{saved_path.resolve()}[/cyan]\n\n"
+            f"[cyan]{escape(str(saved_path.resolve()))}[/cyan]\n\n"
             f"• Work Duration: [bold]{work} min[/bold]\n"
             f"• Short Break: [bold]{s_break} min[/bold]\n"
             f"• Long Break: [bold]{l_break} min[/bold]\n"
@@ -159,34 +186,34 @@ def _handle_unmatched_task(
     # 1. Check if name matches any recent task case-insensitively
     for t in recent_tasks:
         if t["title"].strip().lower() == clean_input.lower():
-            console.print(f"[bold green]✓ Found task in Notion:[/bold green] [bold]{t['title']}[/bold]")
+            console.print(f"[bold green]✓ Found task in Notion:[/bold green] [bold]{escape(t['title'])}[/bold]")
             return t["title"], t["id"], False, False, False
 
     # 2. Query Notion by exact title
     try:
-        with console.status(f"[cyan]Searching Notion for '{clean_input}'...[/cyan]"):
+        with console.status(f"[cyan]Searching Notion for '{escape(clean_input)}'...[/cyan]"):
             found = notion_logger.find_task_by_title(clean_input)
     except NotionError as e:
         # Can't verify right now: defer matching to logging time, which re-checks
         # by exact title and fails loudly (never duplicates) if Notion is still down.
         console.print(
-            f"[yellow]⚠️  {e}[/yellow]\n"
-            f"[dim]Continuing with '{clean_input}'; it will be matched by exact title "
+            f"[yellow]⚠️  {escape(str(e))}[/yellow]\n"
+            f"[dim]Continuing with '{escape(clean_input)}'; it will be matched by exact title "
             f"(or created) when the session is logged.[/dim]\n"
         )
         return clean_input, None, False, False, False
 
     if found:
-        console.print(f"[bold green]✓ Found task in Notion:[/bold green] [bold]{found['title']}[/bold]")
+        console.print(f"[bold green]✓ Found task in Notion:[/bold green] [bold]{escape(found['title'])}[/bold]")
         return found["title"], found["id"], False, False, False
 
     # 3. Not found in Notion -> Offer Medium options
     console.print(
         Panel(
-            f"[bold yellow]⚠️  Task '[bold white]{clean_input}[/bold white]' was not found in your Notion database.[/bold yellow]\n\n"
+            f"[bold yellow]⚠️  Task '[bold white]{escape(clean_input)}[/bold white]' was not found in your Notion database.[/bold yellow]\n\n"
             f"Please choose how you would like to proceed:\n"
             f"  [bold cyan]1[/bold cyan] - Pick an existing task from Notion\n"
-            f"  [bold cyan]2[/bold cyan] - Create '[bold]{clean_input}[/bold]' as a new task in Notion\n"
+            f"  [bold cyan]2[/bold cyan] - Create '[bold]{escape(clean_input)}[/bold]' as a new task in Notion\n"
             f"  [bold cyan]3[/bold cyan] - Continue timer untracked (local only, do not log to Notion)\n"
             f"  [bold red]q[/bold red] - Cancel session",
             title="Task Not Found in Notion",
@@ -203,7 +230,7 @@ def _handle_unmatched_task(
     if action == "1":
         return None, None, False, False, True
     elif action == "2":
-        console.print(f"[cyan]ℹ Will create '[bold]{clean_input}[/bold]' in Notion when session completes.[/cyan]\n")
+        console.print(f"[cyan]ℹ Will create '[bold]{escape(clean_input)}[/bold]' in Notion when session completes.[/cyan]\n")
         return clean_input, None, False, False, False
     elif action == "3":
         console.print(f"[yellow]ℹ Running timer locally. This session will NOT be tracked in Notion.[/yellow]\n")
@@ -219,7 +246,7 @@ def _fetch_tasks_or_warn(notion_logger: NotionLogger, limit: int = 10) -> list:
             return notion_logger.fetch_recent_tasks(limit=limit)
     except NotionError as e:
         console.print(
-            f"[yellow]⚠️  {e}[/yellow]\n"
+            f"[yellow]⚠️  {escape(str(e))}[/yellow]\n"
             "[dim]You can still type a task name; it will be matched by exact title "
             "(or created) when the session is logged.[/dim]"
         )
@@ -254,7 +281,7 @@ def start_cmd(
             "or use [bold]--no-log[/bold] to run offline.\n"
         )
         if Confirm.ask("Would you like to configure Notion now?", default=True):
-            configure_cmd()
+            run_setup()
             cfg = load_config()
         else:
             console.print("[dim]Continuing session without Notion logging...[/dim]\n")
@@ -311,11 +338,11 @@ def start_cmd(
                             time_str = f"{t['time_spent']}m" if t['time_spent'] else "-"
                             table.add_row(
                                 str(idx),
-                                t["title"],
-                                t["project"] or "[dim]-[/dim]",
+                                escape(t["title"]),
+                                escape(t["project"]) or "[dim]-[/dim]",
                                 poms_str,
                                 time_str,
-                                t["status"] or "[dim]-[/dim]"
+                                escape(t["status"]) or "[dim]-[/dim]"
                             )
 
                         console.print(table)
@@ -359,7 +386,7 @@ def start_cmd(
                     default="Deep Work",
                 )
 
-        console.print(f"\n[bold green]▶ Starting Pomodoro Cycle {cycle}/{total_cycles} on '[bold]{current_task}[/bold]'[/bold green]")
+        console.print(f"\n[bold green]▶ Starting Pomodoro Cycle {cycle}/{total_cycles} on '[bold]{escape(current_task)}[/bold]'[/bold green]")
         started_at = datetime.now(timezone.utc)
 
         # Run Work Timer
@@ -387,7 +414,7 @@ def start_cmd(
                 actual_duration = 1
 
             # Check if task was completed
-            is_done = Confirm.ask(f"Did you finish '{current_task}'? (Mark status as Done in Notion)", default=False)
+            is_done = Confirm.ask(f"Did you finish '{escape(current_task)}'? (Mark status as Done in Notion)", default=False)
 
             with console.status("[cyan]Updating task in Notion database...[/cyan]"):
                 try:
@@ -404,7 +431,7 @@ def start_cmd(
                     console.print(
                         Panel(
                             f"[bold green]✓ {action_str} in Notion![/bold green]\n\n"
-                            f"• Task: [bold]{res.get('title', current_task)}[/bold]\n"
+                            f"• Task: [bold]{escape(res.get('title', current_task))}[/bold]\n"
                             f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+1)\n"
                             f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{actual_duration}m)\n"
                             f"• Status: [bold]{'Done' if is_done else 'In Progress'}[/bold]\n"
@@ -413,7 +440,7 @@ def start_cmd(
                         )
                     )
                 except NotionError as e:
-                    console.print(f"[bold red]✗ Failed to update Notion:[/bold red] {e}")
+                    console.print(f"[bold red]✗ Failed to update Notion:[/bold red] {escape(str(e))}")
         elif result.completed and cycle_untracked:
             console.print("[dim]ℹ Session untracked: skipped Notion logging.[/dim]")
 
@@ -487,7 +514,7 @@ def tasks_cmd(
         with console.status("[cyan]Fetching tasks from Notion...[/cyan]"):
             tasks = logger.fetch_recent_tasks(limit=limit)
     except NotionError as e:
-        console.print(f"[bold red]✗ {e}[/bold red]")
+        console.print(f"[bold red]✗ {escape(str(e))}[/bold red]")
         raise typer.Exit(code=1)
 
     if not tasks:
@@ -505,11 +532,11 @@ def tasks_cmd(
         poms_str = f"🍅 {t['pomodoros']}" if t['pomodoros'] else "-"
         time_str = f"{t['time_spent']}m" if t['time_spent'] else "-"
         table.add_row(
-            f"[link={t['url']}]{t['title']}[/link]",
-            t["project"] or "[dim]-[/dim]",
+            f"[link={t['url']}]{escape(t['title'])}[/link]",
+            escape(t["project"]) or "[dim]-[/dim]",
             poms_str,
             time_str,
-            t["status"] or "[dim]-[/dim]"
+            escape(t["status"]) or "[dim]-[/dim]"
         )
 
     console.print(table)
@@ -576,10 +603,10 @@ def log_cmd(
             console.print(
                 Panel(
                     f"[bold green]✓ {action_str} in Notion![/bold green]\n\n"
-                    f"• Task: [bold]{res.get('title', task)}[/bold]\n"
+                    f"• Task: [bold]{escape(res.get('title', task))}[/bold]\n"
                     f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+{pomodoros})\n"
                     f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{duration}m)\n"
-                    + (f"• Project/Client: [bold]{tag}[/bold]\n" if tag and res.get("project_updated") else "")
+                    + (f"• Project/Client: [bold]{escape(tag)}[/bold]\n" if tag and res.get("project_updated") else "")
                     + (f"• Project/Client: [dim]unchanged (existing value kept)[/dim]\n"
                        if tag and not res.get("project_updated") and res["action"] == "updated" else "")
                     + f"• Link: [link={res['url']}]{res['url']}[/link]",
@@ -587,7 +614,7 @@ def log_cmd(
                 )
             )
         except NotionError as e:
-            console.print(f"[bold red]✗ Failed to log session:[/bold red] {e}")
+            console.print(f"[bold red]✗ Failed to log session:[/bold red] {escape(str(e))}")
             raise typer.Exit(code=1)
 
 
@@ -601,7 +628,7 @@ def status_cmd():
     table.add_column("Setting", style="bold white")
     table.add_column("Value", style="cyan")
 
-    table.add_row("Config File", str(cfg.config_source))
+    table.add_row("Config File", escape(str(cfg.config_source)))
     table.add_row("Notion API Key", f"{cfg.api_key[:8]}... (configured)" if cfg.api_key else "[red]Not configured[/red]")
     table.add_row("Database ID", cfg.database_id or "[red]Not configured[/red]")
     table.add_row("Work Duration", f"{cfg.work_minutes} min")
@@ -620,12 +647,12 @@ def status_cmd():
     is_valid, msg, meta = logger.validate_connection()
 
     if not is_valid:
-        console.print(f"[bold red]✗ Connection Error:[/bold red] {msg}")
+        console.print(f"[bold red]✗ Connection Error:[/bold red] {escape(msg)}")
         return
 
-    console.print(f"[bold green]✓ {msg}[/bold green]\n")
+    console.print(f"[bold green]✓ {escape(msg)}[/bold green]\n")
 
-    schema_table = Table(title=f"Database Columns for '{meta.get('title')}'", border_style="green")
+    schema_table = Table(title=f"Database Columns for '{escape(str(meta.get('title')))}'", border_style="green")
     schema_table.add_column("Property Name", style="bold white")
     schema_table.add_column("Type", style="magenta")
     schema_table.add_column("CLI Role", style="green")
@@ -638,7 +665,7 @@ def status_cmd():
 
     for prop_name, prop_type in meta.get("properties", {}).items():
         role = role_by_prop.get(prop_name, "[dim]Ignored / Preserved[/dim]")
-        schema_table.add_row(prop_name, prop_type, role)
+        schema_table.add_row(escape(prop_name), escape(str(prop_type)), role)
 
     console.print(schema_table)
 

@@ -291,3 +291,49 @@ def test_log_does_not_claim_tag_applied_when_existing_value_kept():
             assert result.exit_code == 0
             assert "Write Report" in result.stdout
             assert "existing value kept" in result.stdout
+
+
+def test_start_first_run_setup_passes_real_values_not_typer_defaults():
+    """`start` on an unconfigured install must run setup with plain values (issue #6)."""
+    with patch("notion_pomodoro.cli.load_config", return_value=Config()), \
+         patch("notion_pomodoro.cli.Confirm.ask", return_value=True), \
+         patch("notion_pomodoro.cli.Prompt.ask", side_effect=["secret_abc", "db123"]), \
+         patch("notion_pomodoro.cli.NotionLogger") as mock_logger_cls:
+        mock_logger_cls.return_value.validate_connection.return_value = (False, "bad key", {})
+        result = runner.invoke(app, ["start"])
+
+    assert result.exit_code == 1, result.exception
+    mock_logger_cls.assert_called_once_with(api_key="secret_abc", database_id="db123")
+    assert "bad key" in result.stdout
+
+
+MARKUP_TITLES = ["Fix [/x] parser", "[wip] cleanup", "[bold]not bold"]
+
+
+def test_cli_tasks_renders_titles_with_square_brackets_literally():
+    """Notion titles must not be parsed as Rich markup (issue #7)."""
+    mock_cfg = Config(api_key="secret_test_12345678", database_id="db123")
+    tasks = [
+        {"id": f"p{i}", "title": t, "project": "[client]", "pomodoros": 0, "time_spent": 0,
+         "status": "[/s]", "url": "https://notion.so/p"}
+        for i, t in enumerate(MARKUP_TITLES)
+    ]
+    with patch("notion_pomodoro.cli.load_config", return_value=mock_cfg), \
+         patch("notion_pomodoro.cli.NotionLogger.fetch_recent_tasks", return_value=tasks):
+        result = runner.invoke(app, ["tasks"])
+    assert result.exit_code == 0, result.exception
+    for title in MARKUP_TITLES + ["[client]", "[/s]"]:
+        assert title in result.stdout
+
+
+def test_handle_unmatched_task_with_markup_in_name():
+    from rich.console import Console
+    from notion_pomodoro.cli import _handle_unmatched_task
+
+    mock_logger = MagicMock()
+    mock_logger.find_task_by_title.return_value = None
+    c = Console(file=io.StringIO(), color_system=None, width=200)
+    with patch("notion_pomodoro.cli.Prompt.ask", return_value="2"):
+        name, *_ = _handle_unmatched_task("Fix [/x] parser", [], mock_logger, c)
+    assert name == "Fix [/x] parser"
+    assert "Fix [/x] parser" in c.file.getvalue()
