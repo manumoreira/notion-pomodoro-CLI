@@ -14,6 +14,7 @@ from notion_pomodoro import __version__
 from notion_pomodoro.config import load_config, save_config, clean_database_id
 from notion_pomodoro.notifier import notify_session_end
 from notion_pomodoro.notion import NotionError, NotionLogger
+from notion_pomodoro.pending import PendingSession, PendingStore
 from notion_pomodoro.timer import PomodoroTimer
 
 app = typer.Typer(
@@ -61,7 +62,8 @@ def configure_cmd(
     work_min: Optional[int] = typer.Option(None, "--work", "-w", help="Default work duration in minutes"),
     short_break_min: Optional[int] = typer.Option(None, "--short-break", "-s", help="Default short break minutes"),
     long_break_min: Optional[int] = typer.Option(None, "--long-break", "-l", help="Default long break minutes"),
-    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", help="Default number of cycles before long break"),
+    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", min=1, help="Default number of cycles per session"),
+    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N cycles"),
     use_global: bool = typer.Option(False, "--global", "-g", help="Save to global config ~/.config/notion-pomodoro/.env"),
 ):
     """Setup and validate Notion credentials and default timer durations."""
@@ -72,6 +74,7 @@ def configure_cmd(
         short_break_min=short_break_min,
         long_break_min=long_break_min,
         cycles=cycles,
+        long_break_every=long_break_every,
         use_global=use_global,
     )
 
@@ -83,6 +86,7 @@ def run_setup(
     short_break_min: Optional[int] = None,
     long_break_min: Optional[int] = None,
     cycles: Optional[int] = None,
+    long_break_every: Optional[int] = None,
     use_global: bool = False,
 ) -> None:
     """
@@ -121,6 +125,7 @@ def run_setup(
     s_break = short_break_min or curr_cfg.short_break_minutes
     l_break = long_break_min or curr_cfg.long_break_minutes
     n_cycles = cycles or curr_cfg.cycles
+    n_long_every = long_break_every or curr_cfg.long_break_every
 
     console.print("\n[yellow]⏳ Validating credentials with Notion API...[/yellow]")
     logger = NotionLogger(api_key=api_key, database_id=clean_db)
@@ -143,6 +148,7 @@ def run_setup(
         short_break_minutes=s_break,
         long_break_minutes=l_break,
         cycles=n_cycles,
+        long_break_every=n_long_every,
         use_global=use_global,
     )
 
@@ -153,7 +159,8 @@ def run_setup(
             f"• Work Duration: [bold]{work} min[/bold]\n"
             f"• Short Break: [bold]{s_break} min[/bold]\n"
             f"• Long Break: [bold]{l_break} min[/bold]\n"
-            f"• Cycles: [bold]{n_cycles}[/bold]\n\n"
+            f"• Cycles per Session: [bold]{n_cycles}[/bold]\n"
+            f"• Long Break Every: [bold]{n_long_every} cycles[/bold]\n\n"
             f"[bold]You are all set![/bold] Run [bold green]pomodoro start[/bold green] to begin.",
             title="Setup Complete",
             border_style="green",
@@ -253,6 +260,55 @@ def _fetch_tasks_or_warn(notion_logger: NotionLogger, limit: int = 10) -> list:
         return []
 
 
+def _queue_failed_session(session: PendingSession, error: Exception) -> None:
+    """Keep a session whose Notion update failed, so it can be retried later."""
+    session.last_error = str(error)
+    store = PendingStore()
+    try:
+        store.add(session)
+    except OSError as write_err:
+        console.print(
+            f"[bold red]✗ Failed to update Notion:[/bold red] {escape(str(error))}\n"
+            f"[bold red]✗ Could not save the session locally either:[/bold red] {escape(str(write_err))}"
+        )
+        return
+    console.print(
+        Panel(
+            f"[bold yellow]⚠️  Could not update Notion:[/bold yellow] {escape(str(error))}\n\n"
+            f"Your session ([bold]{escape(session.task_name)}[/bold], +{session.duration_minutes}m) was saved locally "
+            f"and will be retried the next time you run [bold]pomodoro start[/bold] or [bold]pomodoro log[/bold].\n"
+            f"To retry now, run [bold cyan]pomodoro sync[/bold cyan].\n"
+            f"[dim]{escape(str(store.path))}[/dim]",
+            border_style="yellow",
+        )
+    )
+
+
+def _sync_pending(logger: NotionLogger, quiet_if_empty: bool = True) -> None:
+    """Retry sessions queued after earlier Notion failures and report the outcome."""
+    store = PendingStore()
+    pending = store.list()
+    if not pending:
+        if not quiet_if_empty:
+            console.print("[green]✓ No pending sessions: everything is in Notion.[/green]")
+        return
+
+    with console.status(f"[cyan]Syncing {len(pending)} pending session(s) to Notion...[/cyan]"):
+        synced, failed = store.sync(logger)
+
+    for entry, res in synced:
+        console.print(
+            f"[green]✓ Synced pending session:[/green] [bold]{escape(res.get('title', entry.task_name))}[/bold] "
+            f"(+{entry.duration_minutes}m, 🍅 {res['pomodoros']})"
+        )
+    if failed:
+        console.print(
+            f"[yellow]⚠️  {len(failed)} session(s) still pending; latest error: "
+            f"{escape(failed[-1].last_error)}[/yellow]\n"
+            "[dim]Run [bold]pomodoro sync --list[/bold] to inspect them.[/dim]"
+        )
+
+
 @app.command(name="start")
 @app.command(name="work")
 def start_cmd(
@@ -261,7 +317,8 @@ def start_cmd(
     work_min: Optional[int] = typer.Option(None, "--work", "-w", help="Work session duration in minutes"),
     short_break_min: Optional[int] = typer.Option(None, "--short-break", "-s", help="Short break duration in minutes"),
     long_break_min: Optional[int] = typer.Option(None, "--long-break", "-l", help="Long break duration in minutes"),
-    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", help="Number of Pomodoro cycles to run"),
+    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", min=1, help="Number of Pomodoro cycles to run"),
+    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N cycles"),
     auto_break: bool = typer.Option(True, "--auto-break/--prompt-break", help="Automatically transition into break timers"),
     no_log: bool = typer.Option(False, "--no-log", help="Do not log completed sessions to Notion"),
     silent: bool = typer.Option(False, "--silent", help="Disable audio and terminal notifications"),
@@ -273,6 +330,7 @@ def start_cmd(
     s_break_duration = short_break_min or cfg.short_break_minutes
     l_break_duration = long_break_min or cfg.long_break_minutes
     total_cycles = cycles or cfg.cycles
+    long_every = long_break_every or cfg.long_break_every
 
     if not no_log and not cfg.is_configured:
         console.print(
@@ -296,6 +354,7 @@ def start_cmd(
 
     if not no_log and cfg.is_configured:
         notion_logger = NotionLogger(api_key=cfg.api_key, database_id=cfg.database_id)
+        _sync_pending(notion_logger)
 
     # Validate command line --task if provided and Notion is connected
     if current_task and notion_logger and not no_log:
@@ -434,19 +493,32 @@ def start_cmd(
                             f"• Task: [bold]{escape(res.get('title', current_task))}[/bold]\n"
                             f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+1)\n"
                             f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{actual_duration}m)\n"
-                            f"• Status: [bold]{'Done' if is_done else 'In Progress'}[/bold]\n"
+                            f"• Status: [bold]{escape(res.get('status') or 'unchanged')}[/bold]\n"
                             f"• Link: [link={res['url']}]{res['url']}[/link]",
                             border_style="green",
                         )
                     )
                 except NotionError as e:
-                    console.print(f"[bold red]✗ Failed to update Notion:[/bold red] {escape(str(e))}")
+                    _queue_failed_session(
+                        PendingSession(
+                            task_name=current_task,
+                            page_id=current_page_id,
+                            duration_minutes=actual_duration,
+                            pomodoros_count=1,
+                            project_client=current_tag,
+                            mark_completed=is_done,
+                            completed_at=completed_at.isoformat(),
+                        ),
+                        e,
+                    )
         elif result.completed and cycle_untracked:
             console.print("[dim]ℹ Session untracked: skipped Notion logging.[/dim]")
 
-        # Break handling
-        if cycle < total_cycles:
-            is_long_break = (cycle % cfg.cycles == 0)
+        # Break handling: a long break closes every `long_every` cycles (including the
+        # final cycle, so default sessions end with one); the final cycle gets no short break.
+        is_last_cycle = cycle == total_cycles
+        is_long_break = cycle % long_every == 0
+        if not is_last_cycle or is_long_break:
             break_duration = l_break_duration if is_long_break else s_break_duration
             break_type = "Long Break" if is_long_break else "Short Break"
 
@@ -475,7 +547,7 @@ def start_cmd(
                 break
 
             # Prompt for next cycle if not continuous
-            if not auto_break:
+            if not auto_break and not is_last_cycle:
                 ready = Confirm.ask(
                     f"\nReady to begin Cycle {cycle + 1}/{total_cycles}?",
                     default=True,
@@ -578,7 +650,7 @@ def log_cmd(
     duration: int = typer.Option(25, "--duration", "-d", help="Duration in minutes to add"),
     pomodoros: int = typer.Option(1, "--pomodoros", "-p", help="Number of Pomodoros to add"),
     tag: Optional[str] = typer.Option(None, "--tag", "-g", help="Project / Client category"),
-    status: Optional[str] = typer.Option(None, "--status", help="Session status (e.g. In Progress, Done)"),
+    status: Optional[str] = typer.Option(None, "--status", help="Set task status; must be an existing option of the status column (e.g. In Progress)"),
     done: bool = typer.Option(False, "--done", help="Mark task status as Done / Completed"),
 ):
     """Directly log or increment Pomodoros on a task in your Notion database."""
@@ -588,6 +660,8 @@ def log_cmd(
         raise typer.Exit(code=1)
 
     logger = NotionLogger(api_key=cfg.api_key, database_id=cfg.database_id)
+    _sync_pending(logger)
+    completed_at = datetime.now(timezone.utc)
     with console.status("[cyan]Saving progress to Notion...[/cyan]"):
         try:
             res = logger.record_or_increment_task(
@@ -597,7 +671,7 @@ def log_cmd(
                 project_client=tag,
                 status=status,
                 mark_completed=done,
-                completed_at=datetime.now(timezone.utc),
+                completed_at=completed_at,
             )
             action_str = "Created new task" if res["action"] == "created" else "Updated task"
             console.print(
@@ -606,6 +680,7 @@ def log_cmd(
                     f"• Task: [bold]{escape(res.get('title', task))}[/bold]\n"
                     f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+{pomodoros})\n"
                     f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{duration}m)\n"
+                    f"• Status: [bold]{escape(res.get('status') or 'unchanged')}[/bold]\n"
                     + (f"• Project/Client: [bold]{escape(tag)}[/bold]\n" if tag and res.get("project_updated") else "")
                     + (f"• Project/Client: [dim]unchanged (existing value kept)[/dim]\n"
                        if tag and not res.get("project_updated") and res["action"] == "updated" else "")
@@ -614,8 +689,72 @@ def log_cmd(
                 )
             )
         except NotionError as e:
-            console.print(f"[bold red]✗ Failed to log session:[/bold red] {escape(str(e))}")
-            raise typer.Exit(code=1)
+            failure = e
+        else:
+            failure = None
+
+    if failure is not None:
+        _queue_failed_session(
+            PendingSession(
+                task_name=task,
+                duration_minutes=duration,
+                pomodoros_count=pomodoros,
+                project_client=tag,
+                status=status,
+                mark_completed=done,
+                completed_at=completed_at.isoformat(),
+            ),
+            failure,
+        )
+        raise typer.Exit(code=1)
+
+
+@app.command(name="sync")
+def sync_cmd(
+    list_only: bool = typer.Option(False, "--list", help="Show pending sessions without retrying them"),
+    discard: Optional[list[str]] = typer.Option(None, "--discard", help="Drop a pending session by ID (repeatable)"),
+):
+    """Retry sessions that could not be saved to Notion earlier."""
+    store = PendingStore()
+
+    if discard:
+        removed = store.remove(discard)
+        for session_id in removed:
+            console.print(f"[yellow]Discarded pending session {escape(session_id)}.[/yellow]")
+        for session_id in sorted(set(discard) - set(removed)):
+            console.print(f"[red]No pending session with ID {escape(session_id)}.[/red]")
+        if not list_only:
+            return
+
+    if list_only:
+        pending = store.list()
+        if not pending:
+            console.print("[green]✓ No pending sessions.[/green]")
+            return
+        table = Table(title=f"Pending Sessions ({len(pending)})", border_style="yellow")
+        table.add_column("ID", style="bold cyan")
+        table.add_column("Task", style="bold white")
+        table.add_column("Minutes", justify="right")
+        table.add_column("Done?", justify="center")
+        table.add_column("Completed At", style="dim")
+        table.add_column("Tries", justify="right")
+        table.add_column("Last Error", style="red")
+        for e in pending:
+            table.add_row(
+                e.id, escape(e.task_name), str(e.duration_minutes), "✓" if e.mark_completed else "",
+                escape((e.completed_at or e.queued_at)[:16].replace("T", " ")), str(e.attempts),
+                escape(e.last_error),
+            )
+        console.print(table)
+        return
+
+    cfg = load_config()
+    if not cfg.is_configured:
+        console.print("[bold red]✗ Notion is not configured.[/bold red] Run [cyan]pomodoro init[/cyan] first.")
+        raise typer.Exit(code=1)
+    _sync_pending(NotionLogger(api_key=cfg.api_key, database_id=cfg.database_id), quiet_if_empty=False)
+    if store.list():
+        raise typer.Exit(code=1)
 
 
 @app.command(name="schema")
@@ -634,7 +773,13 @@ def status_cmd():
     table.add_row("Work Duration", f"{cfg.work_minutes} min")
     table.add_row("Short Break", f"{cfg.short_break_minutes} min")
     table.add_row("Long Break", f"{cfg.long_break_minutes} min")
-    table.add_row("Default Cycles", f"{cfg.cycles}")
+    table.add_row("Cycles per Session", f"{cfg.cycles}")
+    table.add_row("Long Break Every", f"{cfg.long_break_every} cycles")
+    pending_count = len(PendingStore().list())
+    table.add_row(
+        "Pending Sessions",
+        f"[yellow]{pending_count} (run pomodoro sync)[/yellow]" if pending_count else "0",
+    )
 
     console.print(table)
 

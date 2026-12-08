@@ -1,5 +1,6 @@
 """Notion API client integration for validating databases and logging Pomodoro sessions."""
 
+import logging
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, Optional, Tuple
@@ -23,11 +24,90 @@ def _notion_errors(action: str) -> Iterator[None]:
     except NotionError:
         raise
     except APIResponseError as err:
-        raise NotionError(f"Could not {action}: {err} ({err.code})") from err
+        raise NotionError(f"Could not {action}: {err} ({_code(err)})") from err
     except RequestTimeoutError as err:
         raise NotionError(f"Could not {action}: request timed out") from err
     except Exception as err:
         raise NotionError(f"Could not {action}: {err}") from err
+
+
+_DONE_ALIASES = ["done", "completed", "complete", "finished"]
+_IN_PROGRESS_ALIASES = ["in progress", "in-progress", "doing", "active", "started"]
+_NOT_STARTED_ALIASES = ["not started", "to do", "to-do", "todo", "backlog", "new"]
+# Names of Notion's built-in status groups.
+_DONE_GROUPS = ["complete", "completed", "done"]
+_IN_PROGRESS_GROUPS = ["in progress"]
+_NOT_STARTED_GROUPS = ["to-do", "to do", "todo", "not started"]
+
+
+def _choose_status(
+    prop_name: str,
+    prop_type: str,
+    schema_prop: Dict[str, Any],
+    requested: Optional[str],
+    mark_completed: bool,
+    current_status: Optional[str],
+) -> Optional[str]:
+    """
+    Decide which status option to write, or None to leave the status unchanged.
+
+    - An explicitly requested status must exist (case-insensitive); otherwise NotionError
+      lists the valid options instead of silently writing something else.
+    - Marking complete picks a "done"-like option, falling back to Notion's Complete group.
+    - Otherwise the task moves to an "in progress"-like option only if it is new or not
+      started yet, so Done / Blocked / In Review tasks are not reopened by a pomodoro.
+    - Options are never invented: if nothing suitable exists the status is left alone.
+    """
+    config = schema_prop.get(prop_type) or {}
+    options = [o for o in config.get("options", []) if o.get("name")]
+    groups = config.get("groups", []) if prop_type == "status" else []
+
+    def by_name(name: str) -> Optional[str]:
+        wanted = name.strip().casefold()
+        return next((o["name"] for o in options if o["name"].casefold() == wanted), None)
+
+    def by_alias(aliases: list) -> Optional[str]:
+        return next((m for a in aliases if (m := by_name(a))), None)
+
+    def by_group(group_names: list) -> Optional[str]:
+        names_by_id = {o.get("id"): o["name"] for o in options}
+        for group in groups:
+            if group.get("name", "").casefold() in group_names:
+                for option_id in group.get("option_ids", []):
+                    if option_id in names_by_id:
+                        return names_by_id[option_id]
+        return None
+
+    def in_group(option_name: str, group_names: list) -> bool:
+        option_ids = {o.get("id") for o in options if o["name"].casefold() == option_name.casefold()}
+        return any(
+            group.get("name", "").casefold() in group_names and option_ids & set(group.get("option_ids", []))
+            for group in groups
+        )
+
+    if requested:
+        match = by_name(requested)
+        if match:
+            return match
+        valid = ", ".join(f"'{o['name']}'" for o in options) or "none"
+        raise NotionError(f"Status '{requested}' is not an option of the '{prop_name}' column. Valid options: {valid}.")
+
+    if mark_completed:
+        return by_alias(_DONE_ALIASES) or by_group(_DONE_GROUPS)
+
+    if current_status:
+        not_started = (
+            current_status.casefold() in _NOT_STARTED_ALIASES
+            or in_group(current_status, _NOT_STARTED_GROUPS)
+        )
+        if not not_started:
+            return None
+    return by_alias(_IN_PROGRESS_ALIASES) or by_group(_IN_PROGRESS_GROUPS)
+
+
+def _code(err: APIResponseError) -> str:
+    """Notion error code as plain text ('rate_limited', not 'APIErrorCode.RateLimited')."""
+    return str(getattr(err.code, "value", err.code))
 
 
 def _normalize_title(title: str) -> str:
@@ -41,7 +121,9 @@ class NotionLogger:
     def __init__(self, api_key: str, database_id: str):
         self.api_key = api_key
         self.database_id = database_id
-        self.client = Client(auth=api_key)
+        # notion_client logs every failed request at WARNING to stderr; the CLI reports
+        # errors itself, so only let through errors from the library.
+        self.client = Client(auth=api_key, log_level=logging.ERROR)
 
     def _get_db_info(self) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[str]]:
         """
@@ -125,7 +207,7 @@ class NotionLogger:
             elif err.code == "rate_limited":
                 return False, "Notion API rate limit exceeded. Please try again in a few moments.", {}
             else:
-                return False, f"Notion API error: {err} (code: {err.code})", {}
+                return False, f"Notion API error: {err} (code: {_code(err)})", {}
 
         except RequestTimeoutError:
             return False, "Notion API request timed out. Please check your network connection.", {}
@@ -430,39 +512,19 @@ class NotionLogger:
             updated_props[mapping["time_spent"][0]] = {"number": new_time}
 
         # 4. Status update
+        applied_status: Optional[str] = None
         if mapping.get("status"):
             prop_name, prop_type = mapping["status"]
-            # Determine target status
-            target_status = status
-            if not target_status:
-                target_status = "Done" if mark_completed else "In Progress"
-
-            # Check available status options in schema if possible
-            schema_prop = properties_schema.get(prop_name, {})
-            options = []
-            if prop_type == "status":
-                options = [opt.get("name") for opt in schema_prop.get("status", {}).get("options", [])]
-            elif prop_type == "select":
-                options = [opt.get("name") for opt in schema_prop.get("select", {}).get("options", [])]
-
-            # Match case-insensitively with available options
-            matched_option = target_status
-            if options:
-                for opt in options:
-                    if opt.lower() == target_status.lower():
-                        matched_option = opt
-                        break
-                    elif mark_completed and opt.lower() in ["done", "completed", "complete", "finished"]:
-                        matched_option = opt
-                        break
-                    elif not mark_completed and opt.lower() in ["in progress", "doing", "in-progress", "active"]:
-                        matched_option = opt
-                        break
-
-            if prop_type == "status":
-                updated_props[prop_name] = {"status": {"name": matched_option}}
-            elif prop_type == "select":
-                updated_props[prop_name] = {"select": {"name": matched_option}}
+            applied_status = _choose_status(
+                prop_name=prop_name,
+                prop_type=prop_type,
+                schema_prop=properties_schema.get(prop_name, {}),
+                requested=status,
+                mark_completed=mark_completed,
+                current_status=existing_task["status"] if existing_task else None,
+            )
+            if applied_status:
+                updated_props[prop_name] = {prop_type: {"name": applied_status}}
 
         # 5. Project / Client: set on creation, merged/filled-if-empty on update.
         project_updated = False
@@ -509,18 +571,6 @@ class NotionLogger:
             "pomodoros": new_poms,
             "time_spent": new_time,
             "project_updated": project_updated,
+            "status": applied_status,
             "updated_properties": list(updated_props.keys()),
         }
-
-    # Backwards compatibility alias
-    def log_session(self, task_name: str, duration_minutes: int, tag: Optional[str] = None, status: str = "Completed", **kwargs) -> Dict[str, Any]:
-        """Convenience method wrapping record_or_increment_task."""
-        return self.record_or_increment_task(
-            task_name=task_name,
-            duration_minutes=duration_minutes,
-            pomodoros_count=1,
-            project_client=tag,
-            status=status,
-            mark_completed=(status.lower() in ["completed", "done"]),
-            completed_at=kwargs.get("completed_at")
-        )

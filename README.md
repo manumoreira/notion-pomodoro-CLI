@@ -8,7 +8,7 @@ A lightweight, beautiful Command Line Interface (CLI) Pomodoro timer built in Py
 
 - **Visual Terminal Timer**: Rich live display with real-time countdown, animated progress bar, cycle indicators, and session stats.
 - **Automatic Notion Logging**: Prompts for task name/tags upon completion and creates structured entries in your Notion database.
-- **Configurable Durations**: Default 25 min work, 5 min short break, 15 min long break, 4 cycles (all customizable via flags or config).
+- **Configurable Durations**: Default 25 min work, 5 min short break, 15 min long break, 4 cycles per session with a long break every 4 cycles (all customizable via flags or config).
 - **Interactive Controls**: Press `Ctrl+C` at any time to pause, resume, finish early (logging actual time worked), or skip breaks.
 - **Audio & Terminal Notifications**: Terminal audio chime and prominent completion alert panels right in the console (optional desktop notifications via `--os-notify`).
 - **Direct Logging**: Manually log sessions anytime with `pomodoro log`.
@@ -97,8 +97,11 @@ pomodoro start
 # Start directly on a specific task
 pomodoro start --task "Prepare Client Proposal" --tag "Acme Corp"
 
-# Custom durations (30 min work, 10 min break, 4 cycles)
+# Custom durations (30 min work, 10 min short break, 20 min long break, 4 cycles)
 pomodoro start -w 30 -s 10 -l 20 -c 4
+
+# 6 cycles with a long break after every 3rd
+pomodoro start -c 6 --long-break-every 3
 ```
 
 > **Task Validation**: If a task name is entered that doesn't exist in Notion, the CLI prompts you:
@@ -114,6 +117,9 @@ When the timer completes:
 1. It chimes and displays a completion alert in your terminal.
 2. Prompts: `Did you finish this task? (Mark status as Done in Notion) [y/N]`.
 3. Automatically increments **`Pomodoros` (+1)** and adds to **`Time Spent (min)` (+25m)** directly on the task in Notion.
+4. Updates **Status**: a task that hasn't been started moves to *In Progress*, and answering *yes* marks it *Done*. Tasks that are already Done, Blocked, In Review, etc. keep their status. Custom status names are matched through Notion's *To-do / In progress / Complete* groups, and a status option is never invented.
+
+A short break follows each cycle, except that every `--long-break-every` cycles (default 4) you get a long break instead. The last cycle has no short break, but it still gets the long break if it lands on one, so the default session is 4 pomodoros followed by a long break.
 
 ### View Active Tasks from Notion
 ```bash
@@ -133,6 +139,15 @@ pomodoro break -m 10    # custom 10-min break
 ```bash
 pomodoro log --task "Refactor Auth" --pomodoros 2 --duration 50 --tag "Engineering" --done
 ```
+
+### Offline / Failed Saves
+If Notion can't be reached when a session ends (network down, rate limit, expired token), the session is **not lost**. It's saved to `~/.config/notion-pomodoro/pending.jsonl` and retried automatically the next time you run `pomodoro start` or `pomodoro log`.
+```bash
+pomodoro sync                 # retry pending sessions now
+pomodoro sync --list          # show what's pending and the last error
+pomodoro sync --discard ID    # drop a pending session you don't want to log
+```
+> If Notion applied an update but the response never came back (for example, a timeout right after the write), retrying adds that session again. Check the task in Notion before syncing if the error was a timeout.
 
 ### Inspect Configuration & Notion Database Mapping
 ```bash

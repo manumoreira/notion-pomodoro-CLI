@@ -337,3 +337,52 @@ def test_handle_unmatched_task_with_markup_in_name():
         name, *_ = _handle_unmatched_task("Fix [/x] parser", [], mock_logger, c)
     assert name == "Fix [/x] parser"
     assert "Fix [/x] parser" in c.file.getvalue()
+
+
+# --- Cycle / break sequencing (issue #8) -------------------------------------
+
+import pytest
+
+
+def _run_start_sequence(args, cfg=None):
+    """Run `start --no-log` with an instant timer; return the session types in order."""
+    sessions = []
+
+    def fake_run(self, duration_minutes, session_type="Work", **kwargs):
+        sessions.append((session_type, duration_minutes))
+        return TimerResult(completed=True, elapsed_seconds=0, total_seconds=0)
+
+    with patch("notion_pomodoro.cli.load_config", return_value=cfg or Config()), \
+         patch("notion_pomodoro.cli.PomodoroTimer.run", fake_run), \
+         patch("notion_pomodoro.cli.notify_session_end"):
+        result = runner.invoke(app, ["start", "--no-log", "-t", "Focus", *args], input="\n" * 20)
+    assert result.exit_code == 0, result.output
+    return [s for s, _ in sessions]
+
+
+W, S, L = "Work", "Short Break", "Long Break"
+
+
+def test_default_session_ends_with_long_break():
+    """With 4 cycles and a long break every 4, the long break must actually happen."""
+    assert _run_start_sequence([]) == [W, S, W, S, W, S, W, L]
+
+
+@pytest.mark.parametrize("args, expected", [
+    (["-c", "8"], [W, S, W, S, W, S, W, L, W, S, W, S, W, S, W, L]),
+    (["-c", "3", "-e", "2"], [W, S, W, L, W]),
+    (["-c", "2"], [W, S, W]),
+    (["-c", "1", "-e", "1"], [W, L]),
+])
+def test_cycles_and_long_break_interval_are_independent(args, expected):
+    assert _run_start_sequence(args) == expected
+
+
+def test_long_break_interval_comes_from_config():
+    cfg = Config(cycles=4, long_break_every=2, long_break_minutes=20)
+    assert _run_start_sequence([], cfg=cfg) == [W, S, W, L, W, S, W, L]
+
+
+def test_zero_long_break_interval_rejected():
+    result = runner.invoke(app, ["start", "--no-log", "-e", "0"])
+    assert result.exit_code != 0
