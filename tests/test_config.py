@@ -30,7 +30,7 @@ def test_save_and_load_config(tmp_path, monkeypatch):
         work_minutes=30,
         short_break_minutes=6,
         long_break_minutes=20,
-        cycles=5,
+        long_break_every=3,
         use_global=False,
     )
 
@@ -42,7 +42,7 @@ def test_save_and_load_config(tmp_path, monkeypatch):
     assert cfg.work_minutes == 30
     assert cfg.short_break_minutes == 6
     assert cfg.long_break_minutes == 20
-    assert cfg.cycles == 5
+    assert cfg.long_break_every == 3
     assert cfg.is_configured is True
 
 
@@ -57,7 +57,8 @@ def test_long_break_every_loaded_and_clamped(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text("POMODORO_LONG_BREAK_EVERY=3\n")
     assert config_mod.load_config().long_break_every == 3
 
-    (tmp_path / ".env").write_text("POMODORO_LONG_BREAK_EVERY=0\nPOMODORO_CYCLES=0\n")
+    # Old configs may still contain POMODORO_CYCLES; it is ignored now.
+    (tmp_path / ".env").write_text("POMODORO_LONG_BREAK_EVERY=0\nPOMODORO_CYCLES=4\n")
     cfg = config_mod.load_config()
     assert cfg.long_break_every == 1
-    assert cfg.cycles == 1
+    assert not hasattr(cfg, "cycles")

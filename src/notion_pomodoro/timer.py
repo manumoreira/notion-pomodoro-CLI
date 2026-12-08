@@ -49,8 +49,7 @@ class PomodoroTimer:
         duration_minutes: int,
         session_type: str = "Work",
         task_name: Optional[str] = None,
-        cycle_num: Optional[int] = None,
-        total_cycles: Optional[int] = None,
+        progress_label: Optional[str] = None,
     ) -> TimerResult:
         """
         Run countdown timer with live progress update.
@@ -91,8 +90,8 @@ class PomodoroTimer:
             table.add_column(justify="left", style="bold white")
             table.add_column(justify="right", style="dim")
 
-            if cycle_num and total_cycles:
-                table.add_row(f"🔄 Cycle {cycle_num}/{total_cycles}", f"Target: {duration_minutes}m")
+            if progress_label:
+                table.add_row(escape(progress_label), f"Target: {duration_minutes}m")
             else:
                 table.add_row(f"⏱  Session: {session_type}", f"Target: {duration_minutes}m")
 

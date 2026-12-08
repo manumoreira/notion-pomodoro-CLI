@@ -1,14 +1,16 @@
 """Command line interface for Notion Pomodoro CLI using Typer and Rich."""
 
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Dict, List, Optional
 import typer
-from rich.console import Console
+from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
+from rich.text import Text
 
 from notion_pomodoro import __version__
 from notion_pomodoro.config import load_config, save_config, clean_database_id
@@ -62,8 +64,7 @@ def configure_cmd(
     work_min: Optional[int] = typer.Option(None, "--work", "-w", help="Default work duration in minutes"),
     short_break_min: Optional[int] = typer.Option(None, "--short-break", "-s", help="Default short break minutes"),
     long_break_min: Optional[int] = typer.Option(None, "--long-break", "-l", help="Default long break minutes"),
-    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", min=1, help="Default number of cycles per session"),
-    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N cycles"),
+    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N pomodoros"),
     use_global: bool = typer.Option(False, "--global", "-g", help="Save to global config ~/.config/notion-pomodoro/.env"),
 ):
     """Setup and validate Notion credentials and default timer durations."""
@@ -73,7 +74,6 @@ def configure_cmd(
         work_min=work_min,
         short_break_min=short_break_min,
         long_break_min=long_break_min,
-        cycles=cycles,
         long_break_every=long_break_every,
         use_global=use_global,
     )
@@ -85,7 +85,6 @@ def run_setup(
     work_min: Optional[int] = None,
     short_break_min: Optional[int] = None,
     long_break_min: Optional[int] = None,
-    cycles: Optional[int] = None,
     long_break_every: Optional[int] = None,
     use_global: bool = False,
 ) -> None:
@@ -124,7 +123,6 @@ def run_setup(
     work = work_min or curr_cfg.work_minutes
     s_break = short_break_min or curr_cfg.short_break_minutes
     l_break = long_break_min or curr_cfg.long_break_minutes
-    n_cycles = cycles or curr_cfg.cycles
     n_long_every = long_break_every or curr_cfg.long_break_every
 
     console.print("\n[yellow]⏳ Validating credentials with Notion API...[/yellow]")
@@ -147,7 +145,6 @@ def run_setup(
         work_minutes=work,
         short_break_minutes=s_break,
         long_break_minutes=l_break,
-        cycles=n_cycles,
         long_break_every=n_long_every,
         use_global=use_global,
     )
@@ -159,8 +156,7 @@ def run_setup(
             f"• Work Duration: [bold]{work} min[/bold]\n"
             f"• Short Break: [bold]{s_break} min[/bold]\n"
             f"• Long Break: [bold]{l_break} min[/bold]\n"
-            f"• Cycles per Session: [bold]{n_cycles}[/bold]\n"
-            f"• Long Break Every: [bold]{n_long_every} cycles[/bold]\n\n"
+            f"• Long Break Every: [bold]{n_long_every} pomodoros[/bold]\n\n"
             f"[bold]You are all set![/bold] Run [bold green]pomodoro start[/bold green] to begin.",
             title="Setup Complete",
             border_style="green",
@@ -222,7 +218,7 @@ def _handle_unmatched_task(
             f"  [bold cyan]1[/bold cyan] - Pick an existing task from Notion\n"
             f"  [bold cyan]2[/bold cyan] - Create '[bold]{escape(clean_input)}[/bold]' as a new task in Notion\n"
             f"  [bold cyan]3[/bold cyan] - Continue timer untracked (local only, do not log to Notion)\n"
-            f"  [bold red]q[/bold red] - Cancel session",
+            f"  [bold red]q[/bold red] - End session",
             title="Task Not Found in Notion",
             border_style="yellow",
         )
@@ -309,6 +305,196 @@ def _sync_pending(logger: NotionLogger, quiet_if_empty: bool = True) -> None:
         )
 
 
+@dataclass
+class _TaskChoice:
+    """The task the next pomodoro is for."""
+    name: str
+    page_id: Optional[str] = None
+    untracked: bool = False
+
+
+@dataclass
+class _SessionStats:
+    """Completed pomodoros of one `start` session, for the closing summary."""
+    pomodoros: int = 0
+    focus_minutes: int = 0
+    per_task: Dict[str, List[int]] = field(default_factory=dict)  # name -> [pomodoros, minutes]
+
+    def add(self, task_name: str, minutes: int) -> None:
+        self.pomodoros += 1
+        self.focus_minutes += minutes
+        entry = self.per_task.setdefault(task_name, [0, 0])
+        entry[0] += 1
+        entry[1] += minutes
+
+
+def _format_minutes(minutes: int) -> str:
+    hours, mins = divmod(minutes, 60)
+    return f"{hours}h {mins:02d}m" if hours else f"{mins}m"
+
+
+def _progress_label(number: int, long_every: int, max_pomodoros: Optional[int]) -> str:
+    """E.g. '🍅 #5 · Set 2 (1/4)', or '🍅 #5/8 · Set 2 (1/4)' when capped with -c."""
+    total = f"/{max_pomodoros}" if max_pomodoros else ""
+    set_num, position = divmod(number - 1, long_every)
+    return f"🍅 #{number}{total} · Set {set_num + 1} ({position + 1}/{long_every})"
+
+
+def _print_task_table(tasks: list) -> None:
+    table = Table(title="Select an active task from Notion or enter a task name", border_style="cyan")
+    table.add_column("#", justify="center", style="bold cyan", width=4)
+    table.add_column("Task", style="bold white")
+    table.add_column("Project / Client", style="magenta")
+    table.add_column("🍅", justify="center", style="green")
+    table.add_column("Time", justify="right", style="yellow")
+    table.add_column("Status", style="blue")
+    for idx, t in enumerate(tasks, 1):
+        table.add_row(
+            str(idx),
+            escape(t["title"]),
+            escape(t["project"]) or "[dim]-[/dim]",
+            str(t["pomodoros"]) if t["pomodoros"] else "-",
+            f"{t['time_spent']}m" if t["time_spent"] else "-",
+            escape(t["status"]) or "[dim]-[/dim]",
+        )
+    console.print(table)
+
+
+def _select_task(
+    label: str,
+    notion_logger: Optional[NotionLogger],
+    previous: Optional[_TaskChoice],
+) -> Optional[_TaskChoice]:
+    """
+    Ask which task the next pomodoro is for. Enter keeps `previous` (if any);
+    'q' ends the session, signalled by returning None.
+    """
+    while True:
+        recent_tasks = _fetch_tasks_or_warn(notion_logger) if notion_logger else []
+        if recent_tasks:
+            _print_task_table(recent_tasks)
+            question = f"Select number [1-{len(recent_tasks)}] or enter task name"
+            fallback = "1"
+        else:
+            question = "What are you focusing on?"
+            fallback = "Deep Work"
+
+        enter_hint = f"Enter = keep '{escape(previous.name)}'" if previous else f"Enter = {escape(fallback)}"
+        answer = Prompt.ask(
+            f"[bold green]{escape(label)}[/bold green] - {question} [dim]({enter_hint}, q = end session)[/dim]",
+            default="",
+            show_default=False,
+        ).strip()
+
+        if answer.lower() == "q":
+            return None
+        if not answer:
+            if previous:
+                return previous
+            answer = fallback
+        if recent_tasks and answer.isdigit() and 1 <= int(answer) <= len(recent_tasks):
+            selected = recent_tasks[int(answer) - 1]
+            return _TaskChoice(name=selected["title"], page_id=selected["id"])
+        if not notion_logger:
+            return _TaskChoice(name=answer)
+
+        name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
+            task_input=answer,
+            recent_tasks=recent_tasks,
+            notion_logger=notion_logger,
+            console=console,
+        )
+        if cancelled:
+            return None
+        if retry:
+            continue
+        return _TaskChoice(name=name, page_id=page_id, untracked=untracked)
+
+
+def _log_pomodoro(
+    notion_logger: NotionLogger,
+    choice: _TaskChoice,
+    minutes: int,
+    tag: Optional[str],
+    completed_at: datetime,
+) -> bool:
+    """
+    Record one finished pomodoro in Notion (or queue it if Notion fails).
+    Updates choice.page_id when Notion created the task. Returns whether the task is done.
+    """
+    is_done = Confirm.ask(f"Did you finish '{escape(choice.name)}'? (Mark status as Done in Notion)", default=False)
+
+    with console.status("[cyan]Updating task in Notion database...[/cyan]"):
+        try:
+            res = notion_logger.record_or_increment_task(
+                task_name=choice.name,
+                page_id=choice.page_id,
+                duration_minutes=minutes,
+                pomodoros_count=1,
+                project_client=tag,
+                mark_completed=is_done,
+                completed_at=completed_at,
+            )
+        except NotionError as e:
+            _queue_failed_session(
+                PendingSession(
+                    task_name=choice.name,
+                    page_id=choice.page_id,
+                    duration_minutes=minutes,
+                    pomodoros_count=1,
+                    project_client=tag,
+                    mark_completed=is_done,
+                    completed_at=completed_at.isoformat(),
+                ),
+                e,
+            )
+            return is_done
+
+    # Later pomodoros on the same task update this page directly, no title search needed.
+    choice.page_id = res.get("id") or choice.page_id
+    action_str = "Created new task" if res["action"] == "created" else "Updated task"
+    console.print(
+        Panel(
+            f"[bold green]✓ {action_str} in Notion![/bold green]\n\n"
+            f"• Task: [bold]{escape(res.get('title', choice.name))}[/bold]\n"
+            f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+1)\n"
+            f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{minutes}m)\n"
+            f"• Status: [bold]{escape(res.get('status') or 'unchanged')}[/bold]\n"
+            f"• Link: [link={res['url']}]{res['url']}[/link]",
+            border_style="green",
+        )
+    )
+    return is_done
+
+
+def _print_session_summary(stats: _SessionStats) -> None:
+    if not stats.pomodoros:
+        console.print(Panel("[yellow]No pomodoros completed this session.[/yellow]", border_style="yellow"))
+        return
+
+    table = Table.grid(padding=(0, 3))
+    table.add_column(style="bold white")
+    table.add_column(justify="right", style="green")
+    table.add_column(justify="right", style="yellow")
+    for name, (count, minutes) in stats.per_task.items():
+        table.add_row(escape(name), f"🍅 {count}", _format_minutes(minutes))
+
+    plural = "pomodoro" if stats.pomodoros == 1 else "pomodoros"
+    console.print(
+        Panel(
+            Group(
+                Text.from_markup(
+                    f"[bold green]🎉 {stats.pomodoros} {plural} · "
+                    f"{_format_minutes(stats.focus_minutes)} of focus[/bold green]\n"
+                ),
+                table,
+            ),
+            title="Session Summary",
+            border_style="green",
+        )
+    )
+
+
 @app.command(name="start")
 @app.command(name="work")
 def start_cmd(
@@ -317,19 +503,22 @@ def start_cmd(
     work_min: Optional[int] = typer.Option(None, "--work", "-w", help="Work session duration in minutes"),
     short_break_min: Optional[int] = typer.Option(None, "--short-break", "-s", help="Short break duration in minutes"),
     long_break_min: Optional[int] = typer.Option(None, "--long-break", "-l", help="Long break duration in minutes"),
-    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", min=1, help="Number of Pomodoro cycles to run"),
-    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N cycles"),
+    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", min=1, help="Stop after N pomodoros (default: run until you end the session)"),
+    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N pomodoros"),
     auto_break: bool = typer.Option(True, "--auto-break/--prompt-break", help="Automatically transition into break timers"),
     no_log: bool = typer.Option(False, "--no-log", help="Do not log completed sessions to Notion"),
     silent: bool = typer.Option(False, "--silent", help="Disable audio and terminal notifications"),
     os_notify: bool = typer.Option(False, "--os-notify", help="Also push desktop/OS notifications (disabled by default)"),
 ):
-    """Start a Pomodoro focus session with visual timer and automatic Notion task incrementing."""
+    """
+    Run Pomodoros until you stop: work, short break, ... and a long break every few
+    pomodoros. After each break pick the next task (Enter keeps the current one, q ends).
+    """
     cfg = load_config()
     work_duration = work_min or cfg.work_minutes
     s_break_duration = short_break_min or cfg.short_break_minutes
     l_break_duration = long_break_min or cfg.long_break_minutes
-    total_cycles = cycles or cfg.cycles
+    max_pomodoros = cycles
     long_every = long_break_every or cfg.long_break_every
 
     if not no_log and not cfg.is_configured:
@@ -346,228 +535,94 @@ def start_cmd(
             no_log = True
 
     timer = PomodoroTimer(console=console)
-    current_task = task
-    current_tag = tag
-    current_page_id: Optional[str] = None
     notion_logger: Optional[NotionLogger] = None
-    task_untracked = False
-
     if not no_log and cfg.is_configured:
         notion_logger = NotionLogger(api_key=cfg.api_key, database_id=cfg.database_id)
         _sync_pending(notion_logger)
 
-    # Validate command line --task if provided and Notion is connected
-    if current_task and notion_logger and not no_log:
-        recent_tasks = _fetch_tasks_or_warn(notion_logger)
+    # Resolve --task up front; without it (or if the user asks to pick), show the picker.
+    choice: Optional[_TaskChoice] = None
+    if task and notion_logger:
         t_name, p_id, untracked, cancelled, retry = _handle_unmatched_task(
-            task_input=current_task,
-            recent_tasks=recent_tasks,
+            task_input=task,
+            recent_tasks=_fetch_tasks_or_warn(notion_logger),
             notion_logger=notion_logger,
             console=console,
         )
         if cancelled:
             console.print("[red]Focus session aborted.[/red]")
             raise typer.Exit(code=0)
-        if retry:
-            current_task = None
-        else:
-            current_task = t_name
-            current_page_id = p_id
-            task_untracked = untracked
+        if not retry:
+            choice = _TaskChoice(name=t_name, page_id=p_id, untracked=untracked)
+    elif task:
+        choice = _TaskChoice(name=task)
 
-    for cycle in range(1, total_cycles + 1):
-        cycle_untracked = task_untracked
-        if not current_task:
-            # Interactive task selection from Notion
-            if notion_logger and not no_log:
-                while True:
-                    recent_tasks = _fetch_tasks_or_warn(notion_logger)
+    stats = _SessionStats()
+    number = 0
+    ask_for_task = choice is None
 
-                    if recent_tasks:
-                        table = Table(title="Select an active task from Notion or enter a task name", border_style="cyan")
-                        table.add_column("#", justify="center", style="bold cyan", width=4)
-                        table.add_column("Task", style="bold white")
-                        table.add_column("Project / Client", style="magenta")
-                        table.add_column("🍅", justify="center", style="green")
-                        table.add_column("Time", justify="right", style="yellow")
-                        table.add_column("Status", style="blue")
+    try:
+        while max_pomodoros is None or number < max_pomodoros:
+            label = _progress_label(number + 1, long_every, max_pomodoros)
+            if ask_for_task:
+                choice = _select_task(label, notion_logger, previous=choice)
+                if choice is None:
+                    break
+            ask_for_task = True
+            number += 1
 
-                        for idx, t in enumerate(recent_tasks, 1):
-                            poms_str = str(t['pomodoros']) if t['pomodoros'] else "-"
-                            time_str = f"{t['time_spent']}m" if t['time_spent'] else "-"
-                            table.add_row(
-                                str(idx),
-                                escape(t["title"]),
-                                escape(t["project"]) or "[dim]-[/dim]",
-                                poms_str,
-                                time_str,
-                                escape(t["status"]) or "[dim]-[/dim]"
-                            )
+            console.print(f"\n[bold green]▶ {escape(label)} on '[bold]{escape(choice.name)}[/bold]'[/bold green]")
+            result = timer.run(
+                duration_minutes=work_duration,
+                session_type="Work",
+                task_name=choice.name,
+                progress_label=label,
+            )
+            completed_at = datetime.now(timezone.utc)
 
-                        console.print(table)
-                        user_input = Prompt.ask(
-                            f"[bold green]🍅 Cycle {cycle}/{total_cycles}[/bold green] - Select number [1-{len(recent_tasks)}] or enter task name",
-                            default="1"
-                        ).strip()
+            if result.action == "cancelled":
+                console.print("[red]Focus session aborted.[/red]")
+                break
 
-                        if user_input.isdigit() and 1 <= int(user_input) <= len(recent_tasks):
-                            selected = recent_tasks[int(user_input) - 1]
-                            current_task = selected["title"]
-                            current_page_id = selected["id"]
-                            cycle_untracked = False
-                            break
-                        else:
-                            t_name, p_id, untracked, cancelled, retry = _handle_unmatched_task(
-                                task_input=user_input,
-                                recent_tasks=recent_tasks,
-                                notion_logger=notion_logger,
-                                console=console,
-                            )
-                            if cancelled:
-                                console.print("[red]Focus session aborted.[/red]")
-                                raise typer.Exit(code=0)
-                            if retry:
-                                continue
-                            current_task = t_name
-                            current_page_id = p_id
-                            cycle_untracked = untracked
-                            break
-                    else:
-                        current_task = Prompt.ask(
-                            f"[bold green]🍅 Cycle {cycle}/{total_cycles}[/bold green] - What are you focusing on?",
-                            default="Deep Work",
-                        )
-                        current_page_id = None
-                        break
-            else:
-                current_task = Prompt.ask(
-                    f"[bold green]🍅 Cycle {cycle}/{total_cycles}[/bold green] - What are you focusing on?",
-                    default="Deep Work",
-                )
+            if not silent:
+                notify_session_end("work", task_name=choice.name, console=console, os_notify=os_notify)
 
-        console.print(f"\n[bold green]▶ Starting Pomodoro Cycle {cycle}/{total_cycles} on '[bold]{escape(current_task)}[/bold]'[/bold green]")
-        started_at = datetime.now(timezone.utc)
+            minutes = max(1, result.elapsed_minutes if result.interrupted else work_duration)
+            stats.add(choice.name, minutes)
+            if notion_logger and not choice.untracked:
+                if _log_pomodoro(notion_logger, choice, minutes, tag, completed_at):
+                    choice = None  # Finished tasks can't be "kept" for the next pomodoro.
+            elif choice.untracked:
+                console.print("[dim]ℹ Session untracked: skipped Notion logging.[/dim]")
 
-        # Run Work Timer
-        result = timer.run(
-            duration_minutes=work_duration,
-            session_type="Work",
-            task_name=current_task,
-            cycle_num=cycle,
-            total_cycles=total_cycles,
-        )
+            # Every `long_every`-th pomodoro earns a long break. With a -c cap, the final
+            # pomodoro gets no short break, but still gets its long break.
+            is_long_break = number % long_every == 0
+            is_last = max_pomodoros is not None and number >= max_pomodoros
+            if is_last and not is_long_break:
+                break
 
-        completed_at = datetime.now(timezone.utc)
-
-        if not silent and result.completed:
-            notify_session_end("work", task_name=current_task, console=console, os_notify=os_notify)
-
-        if result.action == "cancelled":
-            console.print("[red]Focus session aborted.[/red]")
-            break
-
-        # Log / Increment in Notion
-        if result.completed and not no_log and not cycle_untracked and notion_logger:
-            actual_duration = result.elapsed_minutes if result.interrupted else work_duration
-            if actual_duration <= 0:
-                actual_duration = 1
-
-            # Check if task was completed
-            is_done = Confirm.ask(f"Did you finish '{escape(current_task)}'? (Mark status as Done in Notion)", default=False)
-
-            with console.status("[cyan]Updating task in Notion database...[/cyan]"):
-                try:
-                    res = notion_logger.record_or_increment_task(
-                        task_name=current_task,
-                        page_id=current_page_id,
-                        duration_minutes=actual_duration,
-                        pomodoros_count=1,
-                        project_client=current_tag,
-                        mark_completed=is_done,
-                        completed_at=completed_at
-                    )
-                    action_str = "Created new task" if res["action"] == "created" else "Updated task"
-                    console.print(
-                        Panel(
-                            f"[bold green]✓ {action_str} in Notion![/bold green]\n\n"
-                            f"• Task: [bold]{escape(res.get('title', current_task))}[/bold]\n"
-                            f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+1)\n"
-                            f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{actual_duration}m)\n"
-                            f"• Status: [bold]{escape(res.get('status') or 'unchanged')}[/bold]\n"
-                            f"• Link: [link={res['url']}]{res['url']}[/link]",
-                            border_style="green",
-                        )
-                    )
-                except NotionError as e:
-                    _queue_failed_session(
-                        PendingSession(
-                            task_name=current_task,
-                            page_id=current_page_id,
-                            duration_minutes=actual_duration,
-                            pomodoros_count=1,
-                            project_client=current_tag,
-                            mark_completed=is_done,
-                            completed_at=completed_at.isoformat(),
-                        ),
-                        e,
-                    )
-        elif result.completed and cycle_untracked:
-            console.print("[dim]ℹ Session untracked: skipped Notion logging.[/dim]")
-
-        # Break handling: a long break closes every `long_every` cycles (including the
-        # final cycle, so default sessions end with one); the final cycle gets no short break.
-        is_last_cycle = cycle == total_cycles
-        is_long_break = cycle % long_every == 0
-        if not is_last_cycle or is_long_break:
-            break_duration = l_break_duration if is_long_break else s_break_duration
             break_type = "Long Break" if is_long_break else "Short Break"
-
-            if not auto_break:
-                should_break = Confirm.ask(
-                    f"\nReady for {break_type} ({break_duration} min)?",
-                    default=True,
-                )
-                if not should_break:
-                    console.print("[dim]Skipping break...[/dim]")
-                    continue
+            break_duration = l_break_duration if is_long_break else s_break_duration
+            if not auto_break and not Confirm.ask(f"\nReady for {break_type} ({break_duration} min)?", default=True):
+                console.print("[dim]Skipping break...[/dim]")
+                continue
 
             console.print(f"\n[bold cyan]☕ Starting {break_type} ({break_duration} min)...[/bold cyan]")
             break_res = timer.run(
                 duration_minutes=break_duration,
-                session_type="Long Break" if is_long_break else "Short Break",
-                cycle_num=cycle,
-                total_cycles=total_cycles,
+                session_type=break_type,
+                progress_label=label,
             )
-
             if not silent and break_res.completed:
                 notify_session_end("long_break" if is_long_break else "short_break", console=console, os_notify=os_notify)
-
             if break_res.action == "cancelled":
                 console.print("[red]Session loop cancelled.[/red]")
                 break
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Session ended.[/yellow]")
 
-            # Prompt for next cycle if not continuous
-            if not auto_break and not is_last_cycle:
-                ready = Confirm.ask(
-                    f"\nReady to begin Cycle {cycle + 1}/{total_cycles}?",
-                    default=True,
-                )
-                if not ready:
-                    console.print("[yellow]Pomodoro session ended early.[/yellow]")
-                    break
-
-            # Clear task selection for next cycle
-            current_task = None
-            current_page_id = None
-            task_untracked = False
-
-    console.print(
-        Panel(
-            f"[bold green]🎉 Great job! Completed {total_cycles} Pomodoro cycle(s).[/bold green]\n"
-            f"[dim]Time to rest and celebrate your progress![/dim]",
-            border_style="green",
-        )
-    )
+    _print_session_summary(stats)
 
 
 @app.command(name="tasks")
@@ -773,8 +828,7 @@ def status_cmd():
     table.add_row("Work Duration", f"{cfg.work_minutes} min")
     table.add_row("Short Break", f"{cfg.short_break_minutes} min")
     table.add_row("Long Break", f"{cfg.long_break_minutes} min")
-    table.add_row("Cycles per Session", f"{cfg.cycles}")
-    table.add_row("Long Break Every", f"{cfg.long_break_every} cycles")
+    table.add_row("Long Break Every", f"{cfg.long_break_every} pomodoros")
     pending_count = len(PendingStore().list())
     table.add_row(
         "Pending Sessions",
