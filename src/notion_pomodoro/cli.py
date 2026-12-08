@@ -61,7 +61,8 @@ def configure_cmd(
     work_min: Optional[int] = typer.Option(None, "--work", "-w", help="Default work duration in minutes"),
     short_break_min: Optional[int] = typer.Option(None, "--short-break", "-s", help="Default short break minutes"),
     long_break_min: Optional[int] = typer.Option(None, "--long-break", "-l", help="Default long break minutes"),
-    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", help="Default number of cycles before long break"),
+    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", min=1, help="Default number of cycles per session"),
+    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N cycles"),
     use_global: bool = typer.Option(False, "--global", "-g", help="Save to global config ~/.config/notion-pomodoro/.env"),
 ):
     """Setup and validate Notion credentials and default timer durations."""
@@ -72,6 +73,7 @@ def configure_cmd(
         short_break_min=short_break_min,
         long_break_min=long_break_min,
         cycles=cycles,
+        long_break_every=long_break_every,
         use_global=use_global,
     )
 
@@ -83,6 +85,7 @@ def run_setup(
     short_break_min: Optional[int] = None,
     long_break_min: Optional[int] = None,
     cycles: Optional[int] = None,
+    long_break_every: Optional[int] = None,
     use_global: bool = False,
 ) -> None:
     """
@@ -121,6 +124,7 @@ def run_setup(
     s_break = short_break_min or curr_cfg.short_break_minutes
     l_break = long_break_min or curr_cfg.long_break_minutes
     n_cycles = cycles or curr_cfg.cycles
+    n_long_every = long_break_every or curr_cfg.long_break_every
 
     console.print("\n[yellow]⏳ Validating credentials with Notion API...[/yellow]")
     logger = NotionLogger(api_key=api_key, database_id=clean_db)
@@ -143,6 +147,7 @@ def run_setup(
         short_break_minutes=s_break,
         long_break_minutes=l_break,
         cycles=n_cycles,
+        long_break_every=n_long_every,
         use_global=use_global,
     )
 
@@ -153,7 +158,8 @@ def run_setup(
             f"• Work Duration: [bold]{work} min[/bold]\n"
             f"• Short Break: [bold]{s_break} min[/bold]\n"
             f"• Long Break: [bold]{l_break} min[/bold]\n"
-            f"• Cycles: [bold]{n_cycles}[/bold]\n\n"
+            f"• Cycles per Session: [bold]{n_cycles}[/bold]\n"
+            f"• Long Break Every: [bold]{n_long_every} cycles[/bold]\n\n"
             f"[bold]You are all set![/bold] Run [bold green]pomodoro start[/bold green] to begin.",
             title="Setup Complete",
             border_style="green",
@@ -261,7 +267,8 @@ def start_cmd(
     work_min: Optional[int] = typer.Option(None, "--work", "-w", help="Work session duration in minutes"),
     short_break_min: Optional[int] = typer.Option(None, "--short-break", "-s", help="Short break duration in minutes"),
     long_break_min: Optional[int] = typer.Option(None, "--long-break", "-l", help="Long break duration in minutes"),
-    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", help="Number of Pomodoro cycles to run"),
+    cycles: Optional[int] = typer.Option(None, "--cycles", "-c", min=1, help="Number of Pomodoro cycles to run"),
+    long_break_every: Optional[int] = typer.Option(None, "--long-break-every", "-e", min=1, help="Take a long break after every N cycles"),
     auto_break: bool = typer.Option(True, "--auto-break/--prompt-break", help="Automatically transition into break timers"),
     no_log: bool = typer.Option(False, "--no-log", help="Do not log completed sessions to Notion"),
     silent: bool = typer.Option(False, "--silent", help="Disable audio and terminal notifications"),
@@ -273,6 +280,7 @@ def start_cmd(
     s_break_duration = short_break_min or cfg.short_break_minutes
     l_break_duration = long_break_min or cfg.long_break_minutes
     total_cycles = cycles or cfg.cycles
+    long_every = long_break_every or cfg.long_break_every
 
     if not no_log and not cfg.is_configured:
         console.print(
@@ -434,7 +442,7 @@ def start_cmd(
                             f"• Task: [bold]{escape(res.get('title', current_task))}[/bold]\n"
                             f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+1)\n"
                             f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{actual_duration}m)\n"
-                            f"• Status: [bold]{'Done' if is_done else 'In Progress'}[/bold]\n"
+                            f"• Status: [bold]{escape(res.get('status') or 'unchanged')}[/bold]\n"
                             f"• Link: [link={res['url']}]{res['url']}[/link]",
                             border_style="green",
                         )
@@ -444,9 +452,11 @@ def start_cmd(
         elif result.completed and cycle_untracked:
             console.print("[dim]ℹ Session untracked: skipped Notion logging.[/dim]")
 
-        # Break handling
-        if cycle < total_cycles:
-            is_long_break = (cycle % cfg.cycles == 0)
+        # Break handling: a long break closes every `long_every` cycles (including the
+        # final cycle, so default sessions end with one); the final cycle gets no short break.
+        is_last_cycle = cycle == total_cycles
+        is_long_break = cycle % long_every == 0
+        if not is_last_cycle or is_long_break:
             break_duration = l_break_duration if is_long_break else s_break_duration
             break_type = "Long Break" if is_long_break else "Short Break"
 
@@ -475,7 +485,7 @@ def start_cmd(
                 break
 
             # Prompt for next cycle if not continuous
-            if not auto_break:
+            if not auto_break and not is_last_cycle:
                 ready = Confirm.ask(
                     f"\nReady to begin Cycle {cycle + 1}/{total_cycles}?",
                     default=True,
@@ -578,7 +588,7 @@ def log_cmd(
     duration: int = typer.Option(25, "--duration", "-d", help="Duration in minutes to add"),
     pomodoros: int = typer.Option(1, "--pomodoros", "-p", help="Number of Pomodoros to add"),
     tag: Optional[str] = typer.Option(None, "--tag", "-g", help="Project / Client category"),
-    status: Optional[str] = typer.Option(None, "--status", help="Session status (e.g. In Progress, Done)"),
+    status: Optional[str] = typer.Option(None, "--status", help="Set task status; must be an existing option of the status column (e.g. In Progress)"),
     done: bool = typer.Option(False, "--done", help="Mark task status as Done / Completed"),
 ):
     """Directly log or increment Pomodoros on a task in your Notion database."""
@@ -606,6 +616,7 @@ def log_cmd(
                     f"• Task: [bold]{escape(res.get('title', task))}[/bold]\n"
                     f"• Total Pomodoros: [bold green]🍅 {res['pomodoros']}[/bold green] (+{pomodoros})\n"
                     f"• Total Time Spent: [bold yellow]{res['time_spent']} min[/bold yellow] (+{duration}m)\n"
+                    f"• Status: [bold]{escape(res.get('status') or 'unchanged')}[/bold]\n"
                     + (f"• Project/Client: [bold]{escape(tag)}[/bold]\n" if tag and res.get("project_updated") else "")
                     + (f"• Project/Client: [dim]unchanged (existing value kept)[/dim]\n"
                        if tag and not res.get("project_updated") and res["action"] == "updated" else "")
@@ -634,7 +645,8 @@ def status_cmd():
     table.add_row("Work Duration", f"{cfg.work_minutes} min")
     table.add_row("Short Break", f"{cfg.short_break_minutes} min")
     table.add_row("Long Break", f"{cfg.long_break_minutes} min")
-    table.add_row("Default Cycles", f"{cfg.cycles}")
+    table.add_row("Cycles per Session", f"{cfg.cycles}")
+    table.add_row("Long Break Every", f"{cfg.long_break_every} cycles")
 
     console.print(table)
 

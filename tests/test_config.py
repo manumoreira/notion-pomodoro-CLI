@@ -44,3 +44,20 @@ def test_save_and_load_config(tmp_path, monkeypatch):
     assert cfg.long_break_minutes == 20
     assert cfg.cycles == 5
     assert cfg.is_configured is True
+
+
+def test_long_break_every_loaded_and_clamped(tmp_path, monkeypatch):
+    from notion_pomodoro import config as config_mod
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_mod, "LOCAL_ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(config_mod, "GLOBAL_ENV_FILE", tmp_path / "missing.env")
+    for key in ["POMODORO_LONG_BREAK_EVERY", "POMODORO_CYCLES"]:
+        monkeypatch.delenv(key, raising=False)
+
+    (tmp_path / ".env").write_text("POMODORO_LONG_BREAK_EVERY=3\n")
+    assert config_mod.load_config().long_break_every == 3
+
+    (tmp_path / ".env").write_text("POMODORO_LONG_BREAK_EVERY=0\nPOMODORO_CYCLES=0\n")
+    cfg = config_mod.load_config()
+    assert cfg.long_break_every == 1
+    assert cfg.cycles == 1

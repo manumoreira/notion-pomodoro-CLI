@@ -20,7 +20,8 @@ class Config:
     work_minutes: int = 25
     short_break_minutes: int = 5
     long_break_minutes: int = 15
-    cycles: int = 4
+    cycles: int = 4  # Pomodoro cycles per `start` session
+    long_break_every: int = 4  # Take a long break after every N cycles
     config_source: Optional[str] = None
 
     @property
@@ -93,7 +94,8 @@ def load_config() -> Config:
     work_minutes = _get_int("POMODORO_WORK_MINUTES", 25)
     short_break_minutes = _get_int("POMODORO_SHORT_BREAK_MINUTES", 5)
     long_break_minutes = _get_int("POMODORO_LONG_BREAK_MINUTES", 15)
-    cycles = _get_int("POMODORO_CYCLES", 4)
+    cycles = max(1, _get_int("POMODORO_CYCLES", 4))
+    long_break_every = max(1, _get_int("POMODORO_LONG_BREAK_EVERY", 4))
 
     return Config(
         api_key=api_key.strip() if api_key else None,
@@ -102,6 +104,7 @@ def load_config() -> Config:
         short_break_minutes=short_break_minutes,
         long_break_minutes=long_break_minutes,
         cycles=cycles,
+        long_break_every=long_break_every,
         config_source=env_path or "Environment / Defaults"
     )
 
@@ -113,7 +116,8 @@ def save_config(
     short_break_minutes: int = 5,
     long_break_minutes: int = 15,
     cycles: int = 4,
-    use_global: bool = False
+    use_global: bool = False,
+    long_break_every: int = 4,
 ) -> Path:
     """Save configuration values to .env file."""
     clean_db_id = clean_database_id(database_id)
@@ -134,5 +138,6 @@ def save_config(
     set_key(target_str, "POMODORO_SHORT_BREAK_MINUTES", str(short_break_minutes), quote_mode="never")
     set_key(target_str, "POMODORO_LONG_BREAK_MINUTES", str(long_break_minutes), quote_mode="never")
     set_key(target_str, "POMODORO_CYCLES", str(cycles), quote_mode="never")
+    set_key(target_str, "POMODORO_LONG_BREAK_EVERY", str(long_break_every), quote_mode="never")
 
     return target_file
