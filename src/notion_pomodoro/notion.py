@@ -1,14 +1,38 @@
 """Notion API client integration for validating databases and logging Pomodoro sessions."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 from notion_client import Client
 from notion_client.errors import APIResponseError, RequestTimeoutError
+
+# Upper bound on result pages scanned when searching for a task by title (100 rows each).
+_MAX_SEARCH_PAGES = 10
 
 
 class NotionError(Exception):
     """Custom exception for Notion API operations."""
     pass
+
+
+@contextmanager
+def _notion_errors(action: str) -> Iterator[None]:
+    """Re-raise any failure inside the block as a NotionError describing `action`."""
+    try:
+        yield
+    except NotionError:
+        raise
+    except APIResponseError as err:
+        raise NotionError(f"Could not {action}: {err} ({err.code})") from err
+    except RequestTimeoutError as err:
+        raise NotionError(f"Could not {action}: request timed out") from err
+    except Exception as err:
+        raise NotionError(f"Could not {action}: {err}") from err
+
+
+def _normalize_title(title: str) -> str:
+    """Normalize a task title for comparison: collapse whitespace, ignore case."""
+    return " ".join(title.split()).casefold()
 
 
 class NotionLogger:
@@ -101,7 +125,7 @@ class NotionLogger:
             elif err.code == "rate_limited":
                 return False, "Notion API rate limit exceeded. Please try again in a few moments.", {}
             else:
-                return False, f"Notion API error: {err.message} (code: {err.code})", {}
+                return False, f"Notion API error: {err} (code: {err.code})", {}
 
         except RequestTimeoutError:
             return False, "Notion API request timed out. Please check your network connection.", {}
@@ -191,149 +215,160 @@ class NotionLogger:
 
         return mapping
 
+    # ------------------------------------------------------------------
+    # Page helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _title_prop_name(mapping: Dict[str, Optional[Tuple[str, str]]]) -> str:
+        if not mapping.get("title"):
+            raise NotionError("The Notion database has no title property.")
+        return mapping["title"][0]
+
+    @staticmethod
+    def _page_to_task(page: Dict[str, Any], mapping: Dict[str, Optional[Tuple[str, str]]]) -> Dict[str, Any]:
+        """Extract the CLI's view of a task from a raw Notion page."""
+        props = page.get("properties", {})
+
+        title = ""
+        if mapping.get("title"):
+            title_objs = props.get(mapping["title"][0], {}).get("title", [])
+            title = "".join(t.get("plain_text", "") for t in title_objs).strip()
+
+        status_val = ""
+        if mapping.get("status"):
+            s_name, s_type = mapping["status"]
+            s_obj = props.get(s_name, {}).get(s_type) or {}
+            status_val = s_obj.get("name", "")
+
+        project_val = ""
+        if mapping.get("project_client"):
+            p_name, p_type = mapping["project_client"]
+            p_obj = props.get(p_name, {})
+            if p_type == "select" and p_obj.get("select"):
+                project_val = p_obj["select"].get("name", "")
+            elif p_type == "multi_select" and p_obj.get("multi_select"):
+                project_val = ", ".join(m.get("name", "") for m in p_obj["multi_select"])
+            elif p_type == "rich_text" and p_obj.get("rich_text"):
+                project_val = "".join(t.get("plain_text", "") for t in p_obj["rich_text"])
+
+        def _number(role: str) -> int:
+            if not mapping.get(role):
+                return 0
+            return props.get(mapping[role][0], {}).get("number") or 0
+
+        page_id = page.get("id", "")
+        return {
+            "id": page_id,
+            "title": title,
+            "status": status_val,
+            "project": project_val,
+            "pomodoros": _number("pomodoros"),
+            "time_spent": _number("time_spent"),
+            "url": page.get("url") or f"https://notion.so/{page_id.replace('-', '')}",
+            "raw_page": page,
+        }
+
+    @staticmethod
+    def _project_payload(
+        prop_type: str,
+        value: str,
+        existing_prop: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Build the property payload for the project/client column, or None to leave it alone.
+
+        For new pages (existing_prop is None) the value is set. For existing pages we never
+        clobber data: multi_select values are merged, select / rich_text are only filled when empty.
+        """
+        value = value.strip()
+        if not value:
+            return None
+
+        if prop_type == "multi_select":
+            current = [{"name": m["name"]} for m in (existing_prop or {}).get("multi_select") or [] if m.get("name")]
+            if any(m["name"].casefold() == value.casefold() for m in current):
+                return None
+            return {"multi_select": current + [{"name": value}]}
+
+        if existing_prop is not None and existing_prop.get(prop_type):
+            # select / rich_text already holds a value: preserve it.
+            return None
+        if prop_type == "select":
+            return {"select": {"name": value}}
+        if prop_type == "rich_text":
+            return {"rich_text": [{"type": "text", "text": {"content": value}}]}
+        return None  # relation etc. cannot be set from free text
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
     def fetch_recent_tasks(self, limit: int = 15) -> list[Dict[str, Any]]:
         """
-        Fetch recently active or updated tasks from the Notion database.
-        Returns a list of dicts: [{'id': page_id, 'title': str, 'status': str, 'project': str, 'pomodoros': int, 'time_spent': int, 'url': str}]
+        Fetch recently edited tasks from the Notion database.
+
+        Returns a list of dicts: [{'id', 'title', 'status', 'project', 'pomodoros', 'time_spent', 'url', 'raw_page'}].
+        Raises NotionError if Notion cannot be reached or queried.
         """
-        try:
-            db, properties, data_source_id = self._get_db_info()
+        with _notion_errors("fetch tasks from Notion"):
+            _, properties, data_source_id = self._get_db_info()
             mapping = self._resolve_property_mapping(properties)
-            title_prop = mapping.get("title", ("Task", "title"))[0]
+            self._title_prop_name(mapping)
 
             response = self._query_database(
                 data_source_id=data_source_id,
                 page_size=limit,
-                sorts=[{"timestamp": "last_edited_time", "direction": "descending"}]
+                sorts=[{"timestamp": "last_edited_time", "direction": "descending"}],
             )
 
-            tasks = []
-            for page in response.get("results", []):
-                props = page.get("properties", {})
-                
-                # Extract title
-                title_objs = props.get(title_prop, {}).get("title", [])
-                task_title = "".join([t.get("plain_text", "") for t in title_objs]).strip()
-                if not task_title:
-                    continue
-
-                # Extract status
-                status_val = "Not Started"
-                if mapping.get("status"):
-                    s_name, s_type = mapping["status"]
-                    s_obj = props.get(s_name, {})
-                    if s_type == "status" and s_obj.get("status"):
-                        status_val = s_obj["status"].get("name", "")
-                    elif s_type == "select" and s_obj.get("select"):
-                        status_val = s_obj["select"].get("name", "")
-
-                # Extract project/client
-                project_val = ""
-                if mapping.get("project_client"):
-                    p_name, p_type = mapping["project_client"]
-                    p_obj = props.get(p_name, {})
-                    if p_type == "select" and p_obj.get("select"):
-                        project_val = p_obj["select"].get("name", "")
-                    elif p_type == "multi_select" and p_obj.get("multi_select"):
-                        project_val = ", ".join([m.get("name", "") for m in p_obj["multi_select"]])
-
-                # Extract pomodoros
-                pomodoros_val = 0
-                if mapping.get("pomodoros"):
-                    pomo_name, _ = mapping["pomodoros"]
-                    pomodoros_val = props.get(pomo_name, {}).get("number") or 0
-
-                # Extract time spent
-                time_val = 0
-                if mapping.get("time_spent"):
-                    time_name, _ = mapping["time_spent"]
-                    time_val = props.get(time_name, {}).get("number") or 0
-
-                tasks.append({
-                    "id": page.get("id"),
-                    "title": task_title,
-                    "status": status_val,
-                    "project": project_val,
-                    "pomodoros": pomodoros_val,
-                    "time_spent": time_val,
-                    "url": page.get("url", f"https://notion.so/{page.get('id', '').replace('-', '')}"),
-                    "raw_page": page
-                })
-
-            return tasks
-        except Exception:
-            # Fall back to empty list on error
-            return []
+        tasks = [self._page_to_task(page, mapping) for page in response.get("results", [])]
+        return [t for t in tasks if t["title"]]
 
     def find_task_by_title(self, task_title: str) -> Optional[Dict[str, Any]]:
-        """Search for an existing task in the database matching title (case-insensitive)."""
-        clean_title = task_title.strip().lower()
-        if not clean_title:
+        """
+        Find a task whose title equals task_title (case- and whitespace-insensitive).
+
+        Only exact title matches are returned: 'Auth' never matches 'Refactor Auth flow'.
+        If several pages share the title, the most recently edited one wins.
+        Returns None if no such task exists; raises NotionError if Notion cannot be queried.
+        """
+        wanted = _normalize_title(task_title)
+        if not wanted:
             return None
 
-        try:
-            db, properties, data_source_id = self._get_db_info()
+        with _notion_errors("search Notion for the task"):
+            _, properties, data_source_id = self._get_db_info()
             mapping = self._resolve_property_mapping(properties)
-            title_prop_name = mapping.get("title", ("Task", "title"))[0]
+            title_prop_name = self._title_prop_name(mapping)
 
-            response = self._query_database(
-                data_source_id=data_source_id,
-                filter={
-                    "property": title_prop_name,
-                    "title": {
-                        "equals": task_title.strip()
-                    }
+            # Notion's title filters are case-sensitive for `equals`, so query with
+            # `contains` and compare exact (normalized) titles locally.
+            cursor: Optional[str] = None
+            for _ in range(_MAX_SEARCH_PAGES):
+                query: Dict[str, Any] = {
+                    "filter": {"property": title_prop_name, "title": {"contains": task_title.strip()}},
+                    "sorts": [{"timestamp": "last_edited_time", "direction": "descending"}],
+                    "page_size": 100,
                 }
-            )
+                if cursor:
+                    query["start_cursor"] = cursor
+                response = self._query_database(data_source_id=data_source_id, **query)
 
-            results = response.get("results", [])
-            if not results:
-                # Try contains filter if exact match returned nothing
-                response = self._query_database(
-                    data_source_id=data_source_id,
-                    filter={
-                        "property": title_prop_name,
-                        "title": {
-                            "contains": task_title.strip()
-                        }
-                    }
-                )
-                results = response.get("results", [])
+                for page in response.get("results", []):
+                    task = self._page_to_task(page, mapping)
+                    if _normalize_title(task["title"]) == wanted:
+                        return task
 
-            if results:
-                page = results[0]
-                props = page.get("properties", {})
-                
-                pomodoros_val = 0
-                if mapping.get("pomodoros"):
-                    pomodoros_val = props.get(mapping["pomodoros"][0], {}).get("number") or 0
-
-                time_val = 0
-                if mapping.get("time_spent"):
-                    time_val = props.get(mapping["time_spent"][0], {}).get("number") or 0
-
-                status_val = ""
-                if mapping.get("status"):
-                    s_name, s_type = mapping["status"]
-                    s_obj = props.get(s_name, {})
-                    if s_type == "status" and s_obj.get("status"):
-                        status_val = s_obj["status"].get("name", "")
-                    elif s_type == "select" and s_obj.get("select"):
-                        status_val = s_obj["select"].get("name", "")
-
-                return {
-                    "id": page.get("id"),
-                    "title": task_title,
-                    "status": status_val,
-                    "pomodoros": pomodoros_val,
-                    "time_spent": time_val,
-                    "url": page.get("url", f"https://notion.so/{page.get('id', '').replace('-', '')}"),
-                    "raw_page": page
-                }
-        except Exception:
-            return None
+                if not response.get("has_more") or not response.get("next_cursor"):
+                    break
+                cursor = response["next_cursor"]
 
         return None
+
+    # ------------------------------------------------------------------
+    # Writes
+    # ------------------------------------------------------------------
 
     def record_or_increment_task(
         self,
@@ -348,76 +383,51 @@ class NotionLogger:
     ) -> Dict[str, Any]:
         """
         Record or increment task progress in Notion.
-        
-        If page_id is provided or task exists:
-          - Increments 'Pomodoros' count
-          - Adds duration to 'Time Spent (min)'
-          - Updates Status (e.g. 'In Progress' or 'Done' / 'Completed')
-          - Updates Session Date if available
-        If task does not exist:
-          - Creates new page with initial values.
+
+        The task is identified by page_id or, failing that, by an exact title match.
+        If it exists:
+          - Increments 'Pomodoros' and adds to 'Time Spent (min)'
+          - Updates Status and Session Date if available
+          - Never renames the page; never overwrites an existing project/client value
+            (multi_select values are merged, select/text values only filled when empty)
+        Otherwise a new page is created.
+
+        Raises NotionError on any failure. In particular, a failed lookup is never
+        treated as "task does not exist", so a transient error cannot create duplicates.
         """
         now = completed_at or datetime.now(timezone.utc)
 
-        try:
-            db, properties_schema, data_source_id = self._get_db_info()
-        except Exception as e:
-            raise NotionError(f"Could not retrieve Notion database schema: {e}") from e
-
+        with _notion_errors("read the Notion database schema"):
+            _, properties_schema, data_source_id = self._get_db_info()
         mapping = self._resolve_property_mapping(properties_schema)
 
-        # Look up existing page if page_id not provided
-        existing_task = None
+        existing_task: Optional[Dict[str, Any]] = None
         if page_id:
-            try:
+            with _notion_errors("load the task from Notion"):
                 raw_page = self.client.pages.retrieve(page_id=page_id)
-                props = raw_page.get("properties", {})
-                pomo_num = 0
-                if mapping.get("pomodoros"):
-                    pomo_num = props.get(mapping["pomodoros"][0], {}).get("number") or 0
-                time_num = 0
-                if mapping.get("time_spent"):
-                    time_num = props.get(mapping["time_spent"][0], {}).get("number") or 0
-
-                existing_task = {
-                    "id": page_id,
-                    "pomodoros": pomo_num,
-                    "time_spent": time_num,
-                    "url": raw_page.get("url", f"https://notion.so/{page_id.replace('-', '')}")
-                }
-            except Exception:
-                existing_task = None
+            if raw_page.get("in_trash") or raw_page.get("archived"):
+                raise NotionError("The selected task is in the Notion trash. Restore it or pick another task.")
+            existing_task = self._page_to_task(raw_page, mapping)
         else:
             existing_task = self.find_task_by_title(task_name)
 
-        # Prepare property updates
         updated_props: Dict[str, Any] = {}
 
-        # 1. Title (always set on creation, optional on update)
-        title_prop = mapping.get("title")
-        if title_prop:
-            prop_name, _ = title_prop
-            updated_props[prop_name] = {
+        # 1. Title: only on creation, so existing pages are never renamed.
+        if not existing_task:
+            updated_props[self._title_prop_name(mapping)] = {
                 "title": [{"type": "text", "text": {"content": task_name}}]
             }
 
         # 2. Pomodoros increment
+        new_poms = (existing_task["pomodoros"] if existing_task else 0) + pomodoros_count
         if mapping.get("pomodoros"):
-            prop_name, _ = mapping["pomodoros"]
-            curr_poms = (existing_task["pomodoros"] if existing_task else 0) or 0
-            new_poms = curr_poms + pomodoros_count
-            updated_props[prop_name] = {"number": new_poms}
-        else:
-            new_poms = pomodoros_count
+            updated_props[mapping["pomodoros"][0]] = {"number": new_poms}
 
         # 3. Time Spent increment
+        new_time = (existing_task["time_spent"] if existing_task else 0) + duration_minutes
         if mapping.get("time_spent"):
-            prop_name, _ = mapping["time_spent"]
-            curr_time = (existing_task["time_spent"] if existing_task else 0) or 0
-            new_time = curr_time + duration_minutes
-            updated_props[prop_name] = {"number": new_time}
-        else:
-            new_time = duration_minutes
+            updated_props[mapping["time_spent"][0]] = {"number": new_time}
 
         # 4. Status update
         if mapping.get("status"):
@@ -426,7 +436,7 @@ class NotionLogger:
             target_status = status
             if not target_status:
                 target_status = "Done" if mark_completed else "In Progress"
-            
+
             # Check available status options in schema if possible
             schema_prop = properties_schema.get(prop_name, {})
             options = []
@@ -454,62 +464,53 @@ class NotionLogger:
             elif prop_type == "select":
                 updated_props[prop_name] = {"select": {"name": matched_option}}
 
-        # 5. Project / Client
+        # 5. Project / Client: set on creation, merged/filled-if-empty on update.
+        project_updated = False
         if project_client and mapping.get("project_client"):
             prop_name, prop_type = mapping["project_client"]
-            if prop_type == "select":
-                updated_props[prop_name] = {"select": {"name": project_client}}
-            elif prop_type == "multi_select":
-                updated_props[prop_name] = {"multi_select": [{"name": project_client}]}
-            elif prop_type == "rich_text":
-                updated_props[prop_name] = {"rich_text": [{"type": "text", "text": {"content": project_client}}]}
+            existing_prop = None
+            if existing_task:
+                existing_prop = existing_task["raw_page"].get("properties", {}).get(prop_name, {})
+            payload = self._project_payload(prop_type, project_client, existing_prop)
+            if payload:
+                updated_props[prop_name] = payload
+                project_updated = True
 
         # 6. Session Date (only if date column is NOT deadline)
         if mapping.get("session_date"):
             prop_name, _ = mapping["session_date"]
             updated_props[prop_name] = {"date": {"start": now.isoformat()}}
 
-        try:
+        with _notion_errors("save the task to Notion"):
             if existing_task:
-                # Update existing page
-                target_id = existing_task["id"]
-                page = self.client.pages.update(
-                    page_id=target_id,
-                    properties=updated_props
-                )
+                page = self.client.pages.update(page_id=existing_task["id"], properties=updated_props)
                 action = "updated"
+                title = existing_task["title"] or task_name
             else:
-                # Create new page
                 parent_arg = {"data_source_id": data_source_id} if data_source_id else {"database_id": self.database_id}
                 try:
-                    page = self.client.pages.create(
-                        parent=parent_arg,
-                        properties=updated_props
-                    )
+                    page = self.client.pages.create(parent=parent_arg, properties=updated_props)
                 except APIResponseError:
-                    if "data_source_id" in parent_arg:
-                        page = self.client.pages.create(
-                            parent={"database_id": self.database_id},
-                            properties=updated_props
-                        )
-                    else:
+                    if "data_source_id" not in parent_arg:
                         raise
+                    page = self.client.pages.create(
+                        parent={"database_id": self.database_id},
+                        properties=updated_props,
+                    )
                 action = "created"
+                title = task_name
 
-            page_id = page.get("id")
-            return {
-                "action": action,
-                "id": page_id,
-                "url": page.get("url", f"https://notion.so/{page_id.replace('-', '')}"),
-                "pomodoros": new_poms,
-                "time_spent": new_time,
-                "updated_properties": list(updated_props.keys())
-            }
-
-        except APIResponseError as err:
-            raise NotionError(f"Failed to save task to Notion: {err.message} ({err.code})") from err
-        except Exception as e:
-            raise NotionError(f"Unexpected error while saving to Notion: {e}") from e
+        new_id = page.get("id") or (existing_task["id"] if existing_task else "")
+        return {
+            "action": action,
+            "id": new_id,
+            "title": title,
+            "url": page.get("url") or f"https://notion.so/{new_id.replace('-', '')}",
+            "pomodoros": new_poms,
+            "time_spent": new_time,
+            "project_updated": project_updated,
+            "updated_properties": list(updated_props.keys()),
+        }
 
     # Backwards compatibility alias
     def log_session(self, task_name: str, duration_minutes: int, tag: Optional[str] = None, status: str = "Completed", **kwargs) -> Dict[str, Any]:

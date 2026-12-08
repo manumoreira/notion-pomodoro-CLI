@@ -137,7 +137,7 @@ def test_handle_unmatched_task_found_in_recent():
     recent = [{"id": "p1", "title": "Existing Task", "project": "Acme"}]
     c = Console(file=io.StringIO(), color_system=None)
 
-    name, page_id, tag, untracked, cancelled, retry = _handle_unmatched_task(
+    name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
         task_input="existing task",
         recent_tasks=recent,
         notion_logger=mock_logger,
@@ -145,7 +145,6 @@ def test_handle_unmatched_task_found_in_recent():
     )
     assert name == "Existing Task"
     assert page_id == "p1"
-    assert tag == "Acme"
     assert not untracked
     assert not cancelled
     assert not retry
@@ -163,7 +162,7 @@ def test_handle_unmatched_task_found_in_notion():
     }
     c = Console(file=io.StringIO(), color_system=None)
 
-    name, page_id, tag, untracked, cancelled, retry = _handle_unmatched_task(
+    name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
         task_input="Database Optimization",
         recent_tasks=[],
         notion_logger=mock_logger,
@@ -171,7 +170,6 @@ def test_handle_unmatched_task_found_in_notion():
     )
     assert name == "Database Optimization"
     assert page_id == "p2"
-    assert tag == "DevOps"
     assert not untracked
 
 
@@ -184,7 +182,7 @@ def test_handle_unmatched_task_not_found_choose_retry():
     c = Console(file=io.StringIO(), color_system=None)
 
     with patch("notion_pomodoro.cli.Prompt.ask", return_value="1"):
-        name, page_id, tag, untracked, cancelled, retry = _handle_unmatched_task(
+        name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
             task_input="Nonexistent Task",
             recent_tasks=[],
             notion_logger=mock_logger,
@@ -203,7 +201,7 @@ def test_handle_unmatched_task_not_found_choose_create():
     c = Console(file=io.StringIO(), color_system=None)
 
     with patch("notion_pomodoro.cli.Prompt.ask", return_value="2"):
-        name, page_id, tag, untracked, cancelled, retry = _handle_unmatched_task(
+        name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
             task_input="Brand New Task",
             recent_tasks=[],
             notion_logger=mock_logger,
@@ -225,7 +223,7 @@ def test_handle_unmatched_task_not_found_choose_untracked():
     c = Console(file=io.StringIO(), color_system=None)
 
     with patch("notion_pomodoro.cli.Prompt.ask", return_value="3"):
-        name, page_id, tag, untracked, cancelled, retry = _handle_unmatched_task(
+        name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
             task_input="Local Scratch",
             recent_tasks=[],
             notion_logger=mock_logger,
@@ -245,7 +243,7 @@ def test_handle_unmatched_task_not_found_choose_cancel():
     c = Console(file=io.StringIO(), color_system=None)
 
     with patch("notion_pomodoro.cli.Prompt.ask", return_value="q"):
-        name, page_id, tag, untracked, cancelled, retry = _handle_unmatched_task(
+        name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
             task_input="Never Mind",
             recent_tasks=[],
             notion_logger=mock_logger,
@@ -253,3 +251,43 @@ def test_handle_unmatched_task_not_found_choose_cancel():
         )
         assert cancelled is True
 
+
+
+def test_cli_tasks_reports_notion_error():
+    from notion_pomodoro.notion import NotionError
+    mock_cfg = Config(api_key="secret_test_12345678", database_id="db123")
+    with patch("notion_pomodoro.cli.load_config", return_value=mock_cfg):
+        with patch("notion_pomodoro.cli.NotionLogger.fetch_recent_tasks",
+                   side_effect=NotionError("Could not fetch tasks from Notion: boom")):
+            result = runner.invoke(app, ["tasks"])
+            assert result.exit_code == 1
+            assert "boom" in result.stdout
+
+
+def test_handle_unmatched_task_search_error_defers_matching():
+    """A Notion outage must not silently mark the task as new or crash the session."""
+    from rich.console import Console
+    from notion_pomodoro.cli import _handle_unmatched_task
+    from notion_pomodoro.notion import NotionError
+
+    mock_logger = MagicMock()
+    mock_logger.find_task_by_title.side_effect = NotionError("offline")
+    c = Console(file=io.StringIO(), color_system=None)
+
+    name, page_id, untracked, cancelled, retry = _handle_unmatched_task(
+        task_input="Write Report", recent_tasks=[], notion_logger=mock_logger, console=c,
+    )
+    assert (name, page_id, untracked, cancelled, retry) == ("Write Report", None, False, False, False)
+    assert "offline" in c.file.getvalue()
+
+
+def test_log_does_not_claim_tag_applied_when_existing_value_kept():
+    mock_cfg = Config(api_key="secret_test_12345678", database_id="db123")
+    return_val = {"action": "updated", "id": "p1", "title": "Write Report", "url": "u",
+                  "pomodoros": 3, "time_spent": 75, "project_updated": False}
+    with patch("notion_pomodoro.cli.load_config", return_value=mock_cfg):
+        with patch("notion_pomodoro.cli.NotionLogger.record_or_increment_task", return_value=return_val):
+            result = runner.invoke(app, ["log", "-t", "write report", "-g", "Other"])
+            assert result.exit_code == 0
+            assert "Write Report" in result.stdout
+            assert "existing value kept" in result.stdout
